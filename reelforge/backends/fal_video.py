@@ -3,11 +3,7 @@
   "engine": "fal_video", "kind": "video",
   "params": {"model": "fal-ai/wan-25-preview/text-to-video", "input": {"duration": "5", "aspect_ratio": "9:16", "resolution": "720p"}}
 
-model is the endpoint as fal.ai names it, input what its page lists besides the prompt. A model that takes no duration needs "seconds": the length of its clip.
-
-Every request is written to fal_ledger.json in the state folder before it is sent, so a run that breaks off never pays for the same shot twice: the next
-one picks up the clip that is already paid for, or stops when nobody can tell whether the request arrived. The budget is a gate before sending.
-It adds up estimates and is no promise about the invoice.
+Every request is written to fal_ledger.json in the state folder before it is sent, so a run that breaks off never pays for the same shot twice.
 """
 from __future__ import annotations
 
@@ -22,21 +18,21 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Collection
-from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from reelforge import __version__
-from reelforge.media import atomic_write_json, is_media, probe, sha256_file, sha256_json
+from reelforge.media import is_media, probe, sha256_file, sha256_json
 from reelforge.net_guard import NoRedirect as _NoRedirect
 from reelforge.net_guard import SafeHTTPHandler, SafeHTTPSHandler
-from reelforge.publish.receipts import Receipts, state_dir
+from reelforge.publish.receipts import state_dir
 
 from .base import BackendError, JobSpec, RenderBackend, RenderResult, cache_key
+from .cloud_ledger import AtomicJsonLedger, parse_usd
 
 QUEUE, PRICES = "queue.fal.run", "api.fal.ai"  # the only hosts that ever get the key
-ESTIMATE = f"https://{PRICES}/v1/models/pricing/estimate?expand=account_pricing"  # the prices of this account, not the public ones
+ESTIMATE = f"https://{PRICES}/v1/models/pricing/estimate?expand=account_pricing"
 MODEL = r"(?a)[A-Za-z0-9][\w.-]*(?:/[A-Za-z0-9][\w.-]*)+"
 MEDIA = r"(?:[a-z0-9-]+\.)*fal\.media"
 SECONDS = r"\d+(\.\d+)?s?"
@@ -45,13 +41,7 @@ _open = urllib.request.build_opener(SafeHTTPHandler(), SafeHTTPSHandler(), _NoRe
 
 
 def usd(text: Any) -> Decimal:
-    try:
-        x = Decimal(str(text))
-    except InvalidOperation:
-        x = Decimal("nan")
-    if not x.is_finite() or x < 0:
-        raise ValueError(f"{text!r} is not an amount in US dollars")
-    return x
+    return parse_usd(text, field="USD", allow_zero=True)
 
 
 def price_usd(text: Any) -> Decimal:
@@ -72,32 +62,13 @@ def options(a: argparse.Namespace) -> dict[str, Any]:
     return {"max_usd": a.max_usd, "accept_usd": a.accept_usd, "force_resend": tuple(a.force_resend)}
 
 
-class Ledger:
-    """One row per request, for all output folders. submitting: written before the request, and the state it keeps when no answer came.
-    submitted: accepted, there is an id. succeeded, failed: finished. rejected: refused by fal.ai, so it cost nothing."""
+class Ledger(AtomicJsonLedger):
+    """One row per request, for all output folders. Shares atomic file-locking with CloudJobLedger."""
+
+    _damaged_hint = "repair it, because it says what was paid for"
 
     def __init__(self, folder: Path | None = None):
-        self.path = Path(folder or state_dir()) / "fal_ledger.json"
-        self._lock = Receipts(self.path.parent)._lock
-
-    def _load(self) -> list[dict]:
-        if not self.path.is_file():
-            return []
-        try:
-            return json.loads(self.path.read_text(encoding="utf-8"))["requests"]
-        except (ValueError, KeyError, TypeError):
-            raise BackendError(f"{self.path.name} is damaged; repair it, because it says what was paid for") from None
-
-    @contextmanager
-    def edit(self):
-        with self._lock("fal_ledger", 30) as got:
-            if not got:
-                raise BackendError(f"{self.path.name} is locked by another process")
-            rows = self._load()
-            before = json.dumps(rows)
-            yield rows
-            if json.dumps(rows) != before:
-                atomic_write_json(self.path, {"schema_version": 1, "requests": rows})
+        super().__init__(Path(folder or state_dir()) / "fal_ledger.json")
 
     def last(self, key: str, job: str, project: str, request: str) -> dict | None:
         with self.edit() as rows:
@@ -111,14 +82,13 @@ class Ledger:
 
 
 def sent(rows: list[dict], key: str, job: str, project: str, request: str) -> dict | None:
-    """The latest request for the same shot, or the same request for it: moving a shot changes its cache key and not what fal.ai is asked for.
-    A refused request cost nothing and must not hide the paid one before it."""
+    """Latest non-rejected request for the same shot or identical payload."""
     return next((r for r in reversed(rows) if r["status"] != "rejected" and (r["key"] == key or (r["job"], r["project"], r["request"]) == (job, project, request))), None)
 
 
 def spent(rows: list[dict], project: str) -> Decimal:
     """Requests with an unknown end count as paid."""
-    return sum((usd(r["usd"]) for r in rows if r["project"] == project and r["status"] != "rejected"), Decimal(0))
+    return AtomicJsonLedger.sum_usd(rows, project)
 
 
 class FalVideoBackend(RenderBackend):
@@ -130,7 +100,6 @@ class FalVideoBackend(RenderBackend):
         self.out, self.max, self.accept = Path(out), usd(max_usd), None if accept_usd is None else price_usd(accept_usd)
         self.force, self.sleep, self.clock, self.ledger = set(force_resend), sleep, clock, Ledger()
 
-    # ---------- offline ----------
     def validate(self, job: JobSpec) -> list[str]:
         out, p = super().validate(job), job.params
         if job.frames:
@@ -159,12 +128,11 @@ class FalVideoBackend(RenderBackend):
         return out
 
     def workflow(self, job: JobSpec) -> dict:
-        """The request: endpoint and body."""
         text = {"prompt": job.prompt} | ({"negative_prompt": job.negative_prompt} if job.negative_prompt else {})
         return {"endpoint_id": job.params.get("model"), "input": {**job.params.get("input", {}), **text}}
 
     def rights(self, job: JobSpec) -> dict[str, str]:
-        return {"model": job.params["model"], "commercial_use": "unknown"}  # depends on the model; read its page and declare it
+        return {"model": job.params["model"], "commercial_use": "unknown"}
 
     def _last(self, job: JobSpec) -> dict | None:
         request = self.workflow(job)
@@ -176,17 +144,22 @@ class FalVideoBackend(RenderBackend):
         with self.ledger.edit() as rows:
             paid = spent(rows, job.project)
         return RenderResult(job_id=job.id, backend=self.name, status="planned", metadata={
-            "request": self.workflow(job), "spent_usd": str(paid), "sent_before": old and {k: old[k] for k in ("status", "request_id", "usd")},
-            "note": "The price is asked for right before sending."})
+            "request": self.workflow(job), "spent_usd": str(paid),
+            "sent_before": old and {k: old[k] for k in ("status", "request_id", "usd")},
+            "note": "The price is asked for right before sending.",
+        })
 
-    # ---------- network ----------
     def _ask(self, method: str, url: str, body: dict | None = None, **headers: str) -> dict:
         u = urllib.parse.urlsplit(url)
-        if u.scheme != "https" or u.netloc not in (QUEUE, PRICES):  # netloc holds port and user as well, so nothing else fits
+        if u.scheme != "https" or u.netloc not in (QUEUE, PRICES):
             raise BackendError("fal.ai: refused to send the key to another host")
         data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-        req = urllib.request.Request(url, data, {"Authorization": f"Key {self._key()}", "User-Agent": f"reelforge/{__version__}", "Accept": "application/json",
-                                                 **({"Content-Type": "application/json"} if data else {}), **headers}, method=method)
+        req = urllib.request.Request(
+            url, data,
+            {"Authorization": f"Key {self._key()}", "User-Agent": f"reelforge/{__version__}", "Accept": "application/json",
+             **({"Content-Type": "application/json"} if data else {}), **headers},
+            method=method,
+        )
         with _open(req, timeout=60) as r:
             got = json.loads(r.read(MAX_ANSWER))
         if not isinstance(got, dict):
@@ -209,7 +182,6 @@ class FalVideoBackend(RenderBackend):
         return " ".join(text.replace(self._key(), "***").split())[:400]
 
     def price(self, request: dict) -> tuple[Decimal, str]:
-        """What one clip counts for, and whose number that is. Raises when nobody vouches for one."""
         quote, why = None, ""
         try:
             got = self._ask("POST", ESTIMATE, {"items": [request]})
@@ -229,7 +201,6 @@ class FalVideoBackend(RenderBackend):
         return self.accept, "accepted by you"
 
     def resume(self, job: JobSpec) -> RenderResult | None:
-        """The clip of an earlier request. None when there is none to wait for, so that submit() may send. Raises when nobody knows."""
         old = self._last(job)
         if old is None or job.id in self.force:
             return None
@@ -252,7 +223,7 @@ class FalVideoBackend(RenderBackend):
         cost, source = self.price(request)
         row = {"id": uuid.uuid4().hex, "key": cache_key(self.name, job, request), "request": sha256_json(request), "job": job.id, "project": job.project,
                "model": request["endpoint_id"], "usd": str(cost), "usd_source": source, "time": int(time.time()), "status": "submitting", "request_id": "", "detail": ""}
-        with self.ledger.edit() as rows:  # check and intent in one step: two runs cannot both send this shot, or share the last dollar
+        with self.ledger.edit() as rows:
             if job.id not in self.force and sent(rows, *(row[k] for k in ("key", "job", "project", "request"))):
                 raise BackendError(f"{job.id} was just sent by another run; not sent again. Run the same command again to fetch its clip")
             if (total := spent(rows, job.project) + cost) > self.max:
@@ -260,15 +231,11 @@ class FalVideoBackend(RenderBackend):
             rows.append(row)
         try:
             got = self._ask("POST", f"https://{QUEUE}/{request['endpoint_id']}", request["input"], **{"X-Fal-No-Retry": "1"})
-        except urllib.error.HTTPError as e:
+        except (urllib.error.HTTPError, OSError, http.client.HTTPException, ValueError) as e:
             why = self._why(e)
-            if 400 <= e.code < 500 and e.code not in (408, 499):
+            if isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500 and e.code not in (408, 499):
                 self.ledger.update(row, status="rejected", detail=why)
                 raise BackendError(f"fal.ai refused {job.id}: {why}") from None
-            self.ledger.update(row, detail=why)
-            raise BackendError(f"{job.id}: no clear answer from fal.ai ({why}); it may have been accepted and is not sent again") from None
-        except (OSError, http.client.HTTPException, ValueError) as e:
-            why = self._why(e)
             self.ledger.update(row, detail=why)
             raise BackendError(f"{job.id}: no clear answer from fal.ai ({why}); it may have been accepted and is not sent again") from None
         rid, urls = str(got.get("request_id") or "")[:200], {k: str(got.get(k) or "") for k in ("status_url", "response_url")}
@@ -278,7 +245,6 @@ class FalVideoBackend(RenderBackend):
         return self._collect(job, self.ledger.update(row, status="submitted", request_id=rid, **urls))
 
     def _collect(self, job: JobSpec, row: dict) -> RenderResult:
-        """Wait for a request that is on record and fetch its clip. Costs nothing, so it can be repeated until it works."""
         out, rid = self.out / f"{job.id}.mp4", row["request_id"]
         facts = {"request_id": rid, "model": row["model"], "usd": row["usd"], "usd_source": row["usd_source"]}
         if not (row["status"] == "succeeded" and out.is_file() and sha256_file(out) == row.get("clip")):
@@ -289,7 +255,7 @@ class FalVideoBackend(RenderBackend):
                     if self.clock() >= end:
                         raise BackendError(f"{job.id} is not finished after {WAIT_S // 60} minutes; {later}")
                     self.sleep(POLL_S)
-                if state.get("error"):  # a failure is "COMPLETED" too
+                if state.get("error"):
                     why = " ".join(f"{state.get('error_type') or ''} {state['error']}".split())[:400]
                     self.ledger.update(row, status="failed", detail=why)
                     raise BackendError(f"{job.id} failed at fal.ai, request {rid}: {why}")
@@ -299,11 +265,11 @@ class FalVideoBackend(RenderBackend):
                     raise BackendError(f"{job.id}: the result has no video; {later}")
                 try:
                     self._download(url, out, rid)
-                except urllib.error.HTTPError as e:  # the file host says nothing about the request, which is paid for
+                except urllib.error.HTTPError as e:
                     raise BackendError(f"{job.id}: the clip could not be fetched, {self._why(e)}; {later}") from None
             except urllib.error.HTTPError as e:
                 why = self._why(e)
-                if e.code in (400, 422):  # the model's own refusal, handed on by fal.ai
+                if e.code in (400, 422):
                     self.ledger.update(row, status="failed", detail=why)
                     raise BackendError(f"{job.id} failed at fal.ai, request {rid}: {why}") from None
                 raise BackendError(f"{job.id}: {why}; {later}") from None
@@ -319,11 +285,10 @@ class FalVideoBackend(RenderBackend):
             if e.code != 429 and e.code < 500:
                 raise
         except (OSError, http.client.HTTPException, ValueError):
-            pass  # the line is down for a moment; asking again is free
+            pass
         return {}
 
     def _download(self, url: str, out: Path, rid: str) -> None:
-        """Without the key, without redirects, from fal.media only."""
         u = urllib.parse.urlsplit(url)
         if u.scheme != "https" or not re.fullmatch(MEDIA, u.netloc):
             host = re.sub(r"[^A-Za-z0-9.:-]", "?", u.netloc)[:100]

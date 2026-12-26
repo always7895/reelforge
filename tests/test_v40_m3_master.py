@@ -292,7 +292,7 @@ def test_remotion_props_schema_alignment_and_zero_core_dependency_bloat(tmp_path
         assert token in comp_tsx
 
     # Hard architectural locks
-    assert reelforge.__version__ == "5.0.0"
+    assert reelforge.__version__ == "6.0.0"
     assert Versioned.SUPPORTED == 1
     assert len(MCP_TOOLS) == 6
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -302,7 +302,7 @@ def test_remotion_props_schema_alignment_and_zero_core_dependency_bloat(tmp_path
     j = JobSpec(id="a", project="p", kind="fx", params={"effect": "nebula"})
     assert cache_key("procedural", j, None) == "ab53146feccefead17c24ff57e30d076aa4aa60ea0b7bd5218dd2bfd4c4dabb3"
     meta = json.loads((ROOT / "GITHUB_METADATA_BILINGUAL.json").read_text(encoding="utf-8"))
-    assert meta["release"]["tag"] == "v5.0.0"
+    assert meta["release"]["tag"] == "v6.0.0"
 
 
 # 5. Carbon High M3 Red-Team Regression Suite (All 8 MUST-FIX Items)

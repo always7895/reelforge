@@ -183,17 +183,10 @@ class Studio:
                 eff_aspect = aspect if (aspect != "9:16" or not taste_obj) else taste_obj.default_aspect
                 ideate_kw: dict[str, Any] = {"style": offline_style, "aspect": eff_aspect, "seconds": float(seconds)}
                 sig_params = inspect.signature(run_ideate).parameters
-                eff_taste = taste_obj
-                if v := voice.strip():
-                    from reelforge.audio.tts import PROVIDERS
-                    known_provs = {"auto", "prerecorded", "breezy", "kokoro-fastapi", "f5", *PROVIDERS}
-                    if v.lower() in known_provs:
-                        if "voice_provider" in sig_params:
-                            ideate_kw["voice_provider"] = v.lower()
-                    else:
-                        eff_taste = (eff_taste or TasteProfile()).model_copy(update={"voice_id": v})
-                        if "voice_provider" in sig_params:
-                            ideate_kw["voice_provider"] = "auto"
+                from reelforge.planner._common import parse_voice_arg
+                voice_prov, eff_taste = parse_voice_arg(voice, taste_obj)
+                if voice_prov and "voice_provider" in sig_params:
+                    ideate_kw["voice_provider"] = voice_prov
                 if "taste" in sig_params and eff_taste is not None:
                     ideate_kw["taste"] = eff_taste
                 planned = run_ideate(str(brief_or_topic), **ideate_kw)
@@ -218,23 +211,16 @@ class Studio:
         run: bool = True,
     ) -> dict[str, Any]:
         """Compile a Markdown/dialogue/JSON script into a Brief via script2video and optionally run Autopilot (always HOLD, submit=False default)."""
-        from reelforge.audio.tts import PROVIDERS
         from reelforge.media import atomic_write_json
         from reelforge.pipeline.autopilot import Autopilot
+        from reelforge.planner._common import parse_voice_arg
         from reelforge.planner.script2video import script_to_brief
         from reelforge.planner.taste import TasteProfile, load_taste
 
         target_out = Path(out).resolve()
         target_out.mkdir(parents=True, exist_ok=True)
         taste_obj = load_taste(taste) if isinstance(taste, (str, Path)) else (taste if isinstance(taste, TasteProfile) else None)
-        voice_prov = ""
-        if v := voice.strip():
-            known_provs = {"auto", "prerecorded", "breezy", "kokoro-fastapi", "f5", *PROVIDERS}
-            if v.lower() in known_provs:
-                voice_prov = v.lower()
-            else:
-                voice_prov = "auto"
-                taste_obj = (taste_obj or TasteProfile()).model_copy(update={"voice_id": v})
+        voice_prov, taste_obj = parse_voice_arg(voice, taste_obj)
         brief = script_to_brief(
             script,
             title=title,

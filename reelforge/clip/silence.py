@@ -165,19 +165,22 @@ def silences(wav: Path, threshold_db: float | Literal["auto"], min_silence_s: fl
     quiet, thresh = [], 10 ** (float(threshold_db) / 10)
     with wave.open(str(wav), "rb") as f:
         ch = f.getnchannels()
-        while raw := f.readframes(WINDOW * 6000):
+        sr = max(1, f.getframerate())
+        win_n = max(16, round(sr * 0.01))
+        while raw := f.readframes(win_n * 6000):
             x = np.frombuffer(raw, "<i2").reshape(-1, ch).astype(np.float32) / 32768
-            full = (len(x) // WINDOW) * WINDOW
+            full = (len(x) // win_n) * win_n
             if full:
-                w = x[:full].reshape(-1, WINDOW, ch)
+                w = x[:full].reshape(-1, win_n, ch)
                 quiet.append((w * w).mean(axis=1).max(axis=1) < thresh)
             if full < len(x):
                 tail = x[full:]
                 quiet.append(np.array([(tail * tail).mean(axis=0).max() < thresh], dtype=bool))
     if not quiet:
         return []
+    step_s = win_n / sr
     edges = np.flatnonzero(np.diff(np.r_[False, np.concatenate(quiet), False].astype(int)))
-    return [(a * WINDOW / RATE, b * WINDOW / RATE) for a, b in edges.reshape(-1, 2).tolist() if (b - a) * WINDOW / RATE >= min_silence_s - NEAR]
+    return [(a * step_s, b * step_s) for a, b in edges.reshape(-1, 2).tolist() if (b - a) * step_s >= min_silence_s - NEAR]
 
 
 def keep(
@@ -218,10 +221,11 @@ def keep(
 
 
 def retime(words: Words, runs: list[Run], fps: Fraction) -> Words:
-    """Every word moves with the frames it is spoken in. Texts, lengths and captions stay."""
-    end, out = float((runs[-1].at + runs[-1].count) / fps), []
+    """Every word moves with the frames it is spoken in. Texts, lengths and captions stay strictly ordered."""
+    end = round(float((runs[-1].at + runs[-1].count) / fps), 6)
     starts = [r.first for r in runs]
     last_frame = runs[-1].first + runs[-1].count - 1
+    raw_spans: list[tuple[Word, float, float]] = []
     for w in words.words:
         frame = min(max(0, math.floor(w.start_s * fps + NEAR)), last_frame)
         idx = bisect_right(starts, frame) - 1
@@ -229,9 +233,34 @@ def retime(words: Words, runs: list[Run], fps: Fraction) -> Words:
             raise ValueError(f"word {w.word!r} at frame {frame} is not covered by any kept run")
         r = runs[idx]
         by = float((r.at - r.first) / fps)
-        ns = round(min(max(0.0, w.start_s + by), max(0.0, end - 1e-4)), 6)
-        ne = round(min(max(ns + 1e-4, w.end_s + by), end), 6)
-        out.append(w.model_copy(update={"start_s": ns, "end_s": ne}))
+        raw_spans.append((w, max(0.0, w.start_s + by), max(0.0, w.end_s + by)))
+
+    eps = 1e-6
+    n = len(raw_spans)
+    placed: list[list[float]] = []
+    prev_end = 0.0
+    for i, (_, s, e) in enumerate(raw_spans):
+        rem_reserve = (n - 1 - i) * eps
+        max_s = max(0.0, round(end - rem_reserve - eps, 6))
+        ns = round(min(max(s, prev_end), max_s), 6)
+        min_e = round(ns + eps, 6)
+        max_e = max(min_e, round(end - rem_reserve, 6))
+        ne = round(min(max(e, min_e), max_e), 6)
+        if ne <= ns:
+            ne = round(ns + eps, 6)
+        placed.append([ns, ne])
+        prev_end = ne
+
+    # Backward compaction if rounding pushed the last span past `end`
+    if placed and placed[-1][1] > end:
+        placed[-1][1] = end
+        for i in range(n - 1, -1, -1):
+            if placed[i][0] >= placed[i][1]:
+                placed[i][0] = round(max(0.0, placed[i][1] - eps), 6)
+            if i > 0 and placed[i - 1][1] > placed[i][0]:
+                placed[i - 1][1] = placed[i][0]
+
+    out = [w.model_copy(update={"start_s": ns, "end_s": ne}) for (w, _, _), (ns, ne) in zip(raw_spans, placed)]
     return Words(timing_source=words.timing_source, text_source=words.text_source, words=tuple(out))
 
 

@@ -406,19 +406,23 @@ def _seek(video, start: int) -> list[str]:
 
 
 def decode(video, width: int, height: int, *, gray: bool = False, start: int = 0, count: int | None = None,
-           fit: str = "stretch", timeout: float | None = None, every: int = 1) -> Iterator[np.ndarray]:
+           fit: str = "stretch", timeout: float | None = None, every: int = 1, cfr_fps: int | Fraction | None = None) -> Iterator[np.ndarray]:
     """Yield decoded frames as uint8 arrays (BGR or gray). fit="cover" center-crops instead of distorting.
-    every>1 drops non-selected frames inside FFmpeg before scaling. Ends with an error when ffmpeg gives no frame for stall_s()."""
+    every>1 drops non-selected frames inside FFmpeg before scaling. cfr_fps converts VFR inputs to constant frame rate.
+    Ends with an error when ffmpeg gives no frame for stall_s()."""
     step = stall_s()
-    if seek := _seek(video, start):
+    seek = [] if cfr_fps is not None else _seek(video, start)
+    if seek:
         start = 0
-    vf = [f"trim=start_frame={start}" + (f":end_frame={start + count}" if count is not None else "")]
+    vf = [f"fps={cfr_fps}"] if cfr_fps is not None else []
+    vf.append(f"trim=start_frame={start}" + (f":end_frame={start + count}" if count is not None else ""))
     if every > 1:
         vf.append(f"select=not(mod(n\\,{every}))")
     vf.append(f"scale={width}:{height}:flags=area+{EXACT}" if fit == "stretch"
               else f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=lanczos+{EXACT},crop={width}:{height}")
     few = ["-threads", "2"] if memory.low() else []
-    p = subprocess.Popen([tool("ffmpeg"), "-v", "error", "-nostdin", *few, *seek, "-i", str(video), "-map", "0:v:0", "-vf", ",".join(vf), "-fps_mode", "passthrough",
+    fps_mode = "cfr" if cfr_fps is not None else "passthrough"
+    p = subprocess.Popen([tool("ffmpeg"), "-v", "error", "-nostdin", *few, *seek, "-i", str(video), "-map", "0:v:0", "-vf", ",".join(vf), "-fps_mode", fps_mode,
                           "-f", "rawvideo", "-pix_fmt", "gray" if gray else "bgr24", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
     shape = (height, width) if gray else (height, width, 3)

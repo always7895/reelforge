@@ -6,7 +6,10 @@ and network (orbiting data points). For real 3D geometry and GLSL use the threej
 from __future__ import annotations
 
 import inspect
+import os
+from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -14,6 +17,7 @@ import cv2
 import numpy as np
 from pydantic import Field
 
+from reelforge import memory
 from reelforge.media import Encoder, probe
 
 from .base import BackendError, JobSpec, RenderBackend, RenderResult, Strict
@@ -138,6 +142,7 @@ def painter(s: ProceduralSpec, width: int, height: int, seed: int) -> Callable[[
     else:
         count = 90
         radius, angle, tilt, pace = 0.12 + 0.42 * rng.random(count) ** 0.7, rng.random(count) * 6.283, rng.uniform(-0.5, 0.5, count), rng.uniform(0.35, 0.9, count)
+        mid_bgr, light_bgr = _bgr(s.mid), _bgr(s.light)
 
         def paint(t):
             t *= s.speed
@@ -149,9 +154,9 @@ def painter(s: ProceduralSpec, width: int, height: int, seed: int) -> Callable[[
             reach = width * 0.13
             for i, j in zip(*np.nonzero(np.triu(gaps < reach, 1))):
                 ends = (tuple(int(c * 16) for c in pts[k]) for k in (i, j))
-                cv2.line(img, *ends, (_bgr(s.mid) * float(1 - gaps[i, j] / reach) * 1.3).tolist(), max(1, width // 540), cv2.LINE_AA, 4)
+                cv2.line(img, *ends, (mid_bgr * float(1 - gaps[i, j] / reach) * 1.3).tolist(), max(1, width // 540), cv2.LINE_AA, 4)
             for p, d in zip(pts, z):
-                cv2.circle(img, tuple(int(c * 16) for c in p), int((2.2 + 1.8 * d) * width / 360 * 16), (_bgr(s.light) * float(0.7 + 0.3 * d)).tolist(), -1, cv2.LINE_AA, 4)
+                cv2.circle(img, tuple(int(c * 16) for c in p), int((2.2 + 1.8 * d) * width / 360 * 16), (light_bgr * float(0.7 + 0.3 * d)).tolist(), -1, cv2.LINE_AA, 4)
             small = cv2.resize(img, (width // 8, height // 8), interpolation=cv2.INTER_AREA)
             halo = cv2.resize(cv2.GaussianBlur(small, (0, 0), 3), (width, height), interpolation=cv2.INTER_LINEAR)
             back = full(_grade(0.22 * np.exp(-((u + 0.15 * np.sin(t)) ** 2 + (v - 0.15 * np.cos(t)) ** 2) * 5), s))
@@ -186,9 +191,24 @@ class ProceduralBackend(RenderBackend):
         meta, out = self.plan(job).metadata, self.out_dir / f"{job.id}.mp4"
         self.out_dir.mkdir(parents=True, exist_ok=True)
         paint = painter(ProceduralSpec(**job.params), job.width, job.height, job.seed)
-        with Encoder(out, job.width, job.height, job.fps) as enc:
-            for i in range(job.num_frames):
-                enc.write(paint(i / job.fps).tobytes())
+        fps = job.fps
+        workers = 2 if memory.low() else min(8, os.cpu_count() or 1)
+        workers = min(workers, max(1, job.num_frames))
+        with Encoder(out, job.width, job.height, fps) as enc:
+            if workers <= 1 or job.num_frames <= 1:
+                for i in range(job.num_frames):
+                    enc.write(paint(i / fps).tobytes())
+            else:
+                # Bounded sliding-window pool: strictly writes frames in 0..num_frames-1 order with O(workers) RAM.
+                window = workers * 2
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    pending = deque(pool.submit(lambda idx: paint(idx / fps).tobytes(), i) for i in range(min(window, job.num_frames)))
+                    nxt = len(pending)
+                    while pending:
+                        enc.write(pending.popleft().result())
+                        if nxt < job.num_frames:
+                            pending.append(pool.submit(lambda idx: paint(idx / fps).tobytes(), nxt))
+                            nxt += 1
         if (got := probe(out)["frames"]) != job.num_frames:
             raise BackendError(f"{job.id}: encoded {got} frames, expected {job.num_frames}")
         return RenderResult(job_id=job.id, backend=self.name, status="succeeded", outputs=(out,), metadata=meta)

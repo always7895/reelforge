@@ -505,7 +505,7 @@ def test_studio_server_styles_and_create(tmp_path):
         assert _ask(web, "GET", "/api/styles", X_ReelForge_Token=None)[0] == 403
         st_code, st_body = _ask(web, "GET", "/api/styles")
         assert st_code == 200
-        assert len(st_body["styles"]) == len(STYLE_PACKS) == 12
+        assert len(st_body["styles"]) == len(STYLE_PACKS) == 17
         ids = {s["id"] for s in st_body["styles"]}
         assert {"vox_documentary", "noir_mystery", "podcast_split", "kinetic_editorial"} <= ids
 

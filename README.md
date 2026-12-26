@@ -22,7 +22,7 @@ The same clips and words, edited twice. On the left nobody checks, and three def
 Install `reelforge` directly from its tagged release on GitHub (requires `git`):
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v5.0.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.0.0"
 ```
 
 ReelForge v3.2.0 (formerly FrameCraft) uses the clean `reelforge` package and CLI name, automatically migrating historical `~/.framecraft` receipts/ledgers and honoring legacy `FRAMECRAFT_*` environment variables as fallback. `reelforge doctor` checks your environment, FFmpeg, face detector, and backends.
@@ -38,7 +38,7 @@ ReelForge checks structure: a moving first 2 seconds, rhythm, readable text, sou
 Needs Python 3.11+. FFmpeg comes from your system or from the `ffmpeg` extra; `ffprobe` is used when present and not required.
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v5.0.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.0.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```

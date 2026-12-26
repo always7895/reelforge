@@ -52,9 +52,21 @@ def lost(tl: Timeline, stems: Sequence[Stem]) -> list[dict[str, str]]:
                 out.append({"feature": "second caption line", "detail": f"{where}: {c.second_line}"})
         else:
             out.append({"feature": "text card", "detail": f"{where}: {c.text}"})
+            if c.layer == "behind_subject":
+                out.append({"feature": "behind_subject matte compositing", "detail": f"{where}: sandwich foreground alpha matte cannot be exported"})
     for c in tl.cuts:
         if kind := c.transition.kind if c.transition else c.enter if c.enter != "cut" else "":
             out.append({"feature": f"transition {kind}", "detail": f"into {c.id}: exported as a hard cut"})
+        if getattr(c, "speed_ramp", None) is not None:
+            out.append({"feature": f"speed_ramp {c.speed_ramp.curve}", "detail": f"on {c.id}: analytical speed ramp exported at 1x speed"})
+        if c.matte is not None:
+            out.append({"feature": "foreground matte", "detail": f"on {c.id}: {c.matte.name} is not linked in NLE timeline"})
+    if getattr(tl, "split_stream", None) is not None:
+        out.append({"feature": "split_stream", "detail": f"{tl.split_stream.position} ({tl.split_stream.ratio:.0%}) secondary stream is not exported"})
+    if getattr(tl, "brand", None) is not None:
+        out.append({"feature": "brand overlay", "detail": "watermark and end card are not exported"})
+    if getattr(tl, "chapters", ()):
+        out.append({"feature": "chapters", "detail": f"{len(tl.chapters)} chapter markers are not exported"})
     if tl.look and tl.look.lut:
         out.append({"feature": "colour table", "detail": tl.look.lut.name if isinstance(tl.look.lut, Path) else tl.look.lut})
     if tl.look and tl.look.grain:
@@ -73,7 +85,15 @@ def found(timeline: Path) -> dict:
     from reelforge.pipeline.autopilot import Brief
     from reelforge.pipeline.timing import resolve_timing
     b, v = Brief.model_validate_json(brief.read_bytes()), m[1]
-    out = {"stems": {"bed": b.audio.path if b.audio else timeline.with_name(f"score_{v}.wav")}, "loop": bool(b.audio and b.audio_loop)}
+    if b.audio:
+        bed_path = b.audio.path
+    elif getattr(b, "music", None) is not None and timeline.with_name(f"bed_{v}.wav").is_file():
+        bed_path = timeline.with_name(f"bed_{v}.wav")
+    elif not timeline.with_name(f"score_{v}.wav").is_file() and timeline.with_name(f"bed_{v}.wav").is_file():
+        bed_path = timeline.with_name(f"bed_{v}.wav")
+    else:
+        bed_path = timeline.with_name(f"score_{v}.wav")
+    out = {"stems": {"bed": bed_path}, "loop": bool((b.audio and b.audio_loop) or getattr(b, "music", None) is not None)}
     if resolve_timing(b, v)[v].voice:
         out["stems"]["voiceover"] = timeline.with_name(f"voiceover_{v}.wav")
         out["words"] = timeline.with_name(f"words_{v}.json")
@@ -123,6 +143,8 @@ def export(tl: Timeline, out, *, name: str = "film", to: Sequence[str] = ("otio"
     """Write the exports, their files and export_report.json into the folder out. stems: file per role of STEMS. loop: repeat a bed that is too short;
     None does what audio_loop of the timeline says."""
     out, stems, loop = Path(out), stems or {}, tl.audio_loop if loop is None else loop
+    if not isinstance(name, str) or not name.strip() or "/" in name or "\\" in name or ".." in name or "\0" in name or Path(name).name != name:
+        raise ValueError(f"unsafe export name {name!r}: must be a plain filename without path separators")
     if bad := [t for t in to if t not in EXPORTERS]:
         raise ValueError(f"unknown export format {', '.join(bad)}; choose {', '.join(EXPORTERS)}")
     if not to or set(stems) - set(STEMS):

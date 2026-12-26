@@ -37,7 +37,8 @@ class Segment(Quiet):
     speaker: str = ""  # optional Character.id for multi-speaker dialogue; falls back to Character.voice when segment.voice is empty
     pre_lap_s: float = Field(default=0.0, ge=0.0, le=0.5, allow_inf_nan=False)   # J-Cut: audio pre-lap before visual cut
     tail_over_s: float = Field(default=0.0, ge=0.0, le=0.5, allow_inf_nan=False)  # L-Cut: audio tail-over after visual cut
-    NEW: ClassVar[frozenset[str]] = frozenset({"second_line", "speaker", "pre_lap_s", "tail_over_s"})
+    voice_instruction: str = ""  # optional per-segment emotion/delivery direction (Qwen3-TTS, CosyVoice3, Chatterbox)
+    NEW: ClassVar[frozenset[str]] = frozenset({"second_line", "speaker", "pre_lap_s", "tail_over_s", "voice_instruction"})
 
     @model_validator(mode="after")
     def _check(self):
@@ -84,7 +85,8 @@ class Captions(Quiet):
     speaker_colors: dict[str, str] | None = None  # optional speaker_id -> #RRGGBB map for multi-speaker captions
     keywords: tuple[str, ...] = ()                # optional power-words highlighted with keyword_color (or highlight_color)
     keyword_color: str | None = Field(default=None, pattern=HEX)
-    NEW: ClassVar[frozenset[str]] = frozenset({"word_motion", "speaker_colors", "keywords", "keyword_color"})
+    max_words_per_cue: int | None = Field(default=None, ge=1, le=12)  # Hormozi burst mode (e.g. 2-3 words/cue); None preserves line grouping
+    NEW: ClassVar[frozenset[str]] = frozenset({"word_motion", "speaker_colors", "keywords", "keyword_color", "max_words_per_cue"})
 
     _preset = model_validator(mode="before")(preset)
 
@@ -204,14 +206,23 @@ def pack_shot_segments(
 
 
 def synthesize(s: Segment, folder: Path, *, voice: str | None = None) -> Path:
-    """The sound of a segment. A finished one is kept until its text, voice, speed or engine changes."""
+    """The sound of a segment. A finished one is kept until its text, voice, speed, instruction or engine changes."""
     eff_voice = s.voice if voice is None else voice
     p, out, mark = provider(s), folder / f"{s.id}.wav", folder / f"{s.id}.json"
-    key = sha256_json({"provider": p.name, "engine": p.key(), "text": s.text, "voice": eff_voice, "speed": s.speed,
-                       "source": sha256_file(s.audio_path.path) if s.audio_path else ""})
+    instr = s.voice_instruction.strip()
+    key_payload: dict[str, Any] = {
+        "provider": p.name, "engine": p.key(), "text": s.text, "voice": eff_voice, "speed": s.speed,
+        "source": sha256_file(s.audio_path.path) if s.audio_path else "",
+    }
+    if instr:
+        key_payload["voice_instruction"] = instr
+    key = sha256_json(key_payload)
     old = json.loads(mark.read_text(encoding="utf-8")) if mark.is_file() else {}
     if not out.is_file() or old != {"key": key, "wav": sha256_file(out)}:
-        p.speak(s.text, out, eff_voice, s.speed)
+        if instr and callable(speak_instruct := getattr(p, "speak_instruct", None)):
+            speak_instruct(s.text, out, eff_voice, s.speed, instr)
+        else:
+            p.speak(s.text, out, eff_voice, s.speed)
         atomic_write_json(mark, {"key": key, "wav": sha256_file(out)})
     return out
 

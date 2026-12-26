@@ -12,7 +12,9 @@ import argparse
 import base64
 import json
 import os
+import re
 import sys
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -134,6 +136,52 @@ class SafeArea(Strict):
     right: float = Field(default=0.12, ge=0, lt=0.5)
 
 
+_TOKEN_RX = re.compile(r"[\x21-\x7e]+|.")
+_NARROW_CH = frozenset("ilIjtfr1|.,:;!'\"()[]{}")
+_WIDE_CH = frozenset("MWmw@#%&")
+
+
+def _approx_text_width(text: str, size: float) -> float:
+    """Deterministic glyph-width estimate mirroring scene_engine.html 600-weight sans-serif layout."""
+    units = 0.0
+    for ch in text:
+        if ch == " ":
+            units += 0.28
+        elif unicodedata.east_asian_width(ch) in ("W", "F"):
+            units += 1.0
+        elif ch in _NARROW_CH:
+            units += 0.35
+        elif ch in _WIDE_CH:
+            units += 0.85
+        elif "A" <= ch <= "Z":
+            units += 0.68
+        else:
+            units += 0.56
+    return units * size
+
+
+def _caption_fits_safe_area(c: Caption, width: int, height: int, sa: SafeArea) -> bool:
+    """Mirror scene_engine.html wrap() + drawCaptions() safe-area check offline."""
+    box_w = (1.0 - sa.left - sa.right) * width
+    box_h = (1.0 - sa.top - sa.bottom) * height
+    size = c.size * min(width, height)
+    avail_w = box_w - 0.8 * size
+    if avail_w <= 0 or box_h <= 0:
+        return False
+    lines: list[str] = []
+    for para in c.text.split("\n"):
+        line = ""
+        for token in _TOKEN_RX.findall(para):
+            if line and _approx_text_width(line + token, size) > avail_w:
+                lines.append(line.rstrip())
+                line = ""
+            if line or token != " ":
+                line += token
+        lines.append(line.rstrip())
+    wide = max((_approx_text_width(ln, size) for ln in lines), default=0.0)
+    return len(lines) * (size * 1.7) <= box_h and wide <= avail_w + 1.0
+
+
 class SceneSpec(Strict):
     aspect: Literal["9:16", "16:9", "1:1"] = "9:16"
     fps: int = Field(default=24, ge=1, le=60)
@@ -149,9 +197,12 @@ class SceneSpec(Strict):
 
     @model_validator(mode="after")
     def _captions(self):
+        w, h = SIZES[self.aspect]
         for c in self.captions:
             if c.end >= self.total_frames:
                 raise ValueError(f"caption {c.text!r} ends at {c.end}, film has {self.total_frames} frames")
+            if not _caption_fits_safe_area(c, w, h, self.safe_area):
+                raise ValueError(f"caption does not fit the safe area: {c.text!r}")
         for i, a in enumerate(self.captions):
             for b in self.captions[i + 1:]:
                 if a.position == b.position and a.start <= b.end and b.start <= a.end:

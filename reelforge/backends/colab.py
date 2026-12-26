@@ -21,8 +21,9 @@ from pydantic import Field
 
 from reelforge.media import atomic_write_json, is_media, read_image, sha256_file
 
-from .base import SHA256, BackendError, JobSpec, RenderBackend, RenderResult, Strict
-from .comfy_remote import IMAGE_MODELS, VIDEO_MODELS, ComfyParams, build_workflow, comfy_errors, input_name
+from .base import SAFE_ID, SHA256, BackendError, JobSpec, RenderBackend, RenderResult, Strict
+from .comfy_remote import IMAGE_MODELS, VIDEO_MODELS, WAN22_TI2V_5B_MODELS, ComfyParams, build_workflow, comfy_errors, input_name
+from .registry import native, native_size
 from .threejs_fx import HEX
 
 TEMPLATES = Path(__file__).parent / "colab_templates"
@@ -35,6 +36,8 @@ MAX_MANIFEST_BYTES = 1 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 512 * 1024 * 1024
 MAX_TOTAL_IMPORT_BYTES = 2 * 1024 * 1024 * 1024
 _SHA256_RX = re.compile(SHA256)
+_SAFE_ID_RX = re.compile(SAFE_ID)
+_COLAB_VIDEO_ENGINES = frozenset({"wan", "wan22_ti2v_5b"})
 
 
 class BlenderParams(Strict):
@@ -52,11 +55,14 @@ def job_document(job: JobSpec) -> dict:
     if job.kind == "scene3d":
         return d | BlenderParams(**job.params).model_dump()
     inputs = {}
+    models = IMAGE_MODELS
     if job.kind == "video":
-        inputs[input_name(job, "start")] = job.frames.start_sha256
-        if job.frames.end:
-            inputs[input_name(job, "end")] = job.frames.end_sha256
-    return d | {"inputs": inputs, "models": VIDEO_MODELS if job.kind == "video" else IMAGE_MODELS, "workflow": build_workflow(job)}
+        models = WAN22_TI2V_5B_MODELS if ComfyParams(**job.params).engine == "wan22_ti2v_5b" else VIDEO_MODELS
+        if job.frames:
+            inputs[input_name(job, "start")] = job.frames.start_sha256
+            if job.frames.end:
+                inputs[input_name(job, "end")] = job.frames.end_sha256
+    return d | {"inputs": inputs, "models": models, "workflow": build_workflow(job)}
 
 
 def fill(template: Path, document: dict) -> dict:
@@ -86,7 +92,7 @@ class ColabBackend(RenderBackend):
             return out
         out += comfy_errors(job)
         # The notebook downloads a fixed, hash-checked model list, so other engines and file names would fail in Colab.
-        if not out and (job.kind == "video" and ComfyParams(**job.params).engine != "wan" or ComfyParams(**job.params).files):
+        if not out and (job.kind == "video" and ComfyParams(**job.params).engine not in _COLAB_VIDEO_ENGINES or ComfyParams(**job.params).files):
             out.append("the Colab notebook runs the default Wan or FLUX models only")
         return out
 
@@ -163,22 +169,30 @@ def pack_colab_batch(brief_or_path: Any, out_dir: Path) -> dict[str, Any]:
                     shutil.copy2(ref.path, dest)
                 job_inputs[slot] = f"inputs/{fname}"
                 copied_inputs[f"inputs/{fname}"] = digest
-        need_frames = shot_frames.get(s.id, max(1, round(s.seconds * brief.fps))) + handles.get(s.id, 0)
+        raw_frames = shot_frames.get(s.id, max(1, round(s.seconds * brief.fps))) + handles.get(s.id, 0)
+        if s.kind == "video":
+            job_w, job_h = native_size("comfy_remote", "video", s.params, brief.width, brief.height)
+            need_frames, job_fps = native("comfy_remote", "video", s.params, raw_frames, brief.fps)
+        elif s.kind == "image":
+            job_w, job_h = native_size("comfy_remote", "image", s.params, brief.width, brief.height)
+            need_frames, job_fps = 1, brief.fps
+        else:
+            job_w, job_h, need_frames, job_fps = brief.width, brief.height, raw_frames, brief.fps
         jobs.append({
             "job_id": s.id,
             "kind": s.kind,
             "prompt": f"{s.picture}. Motion: {s.cause}. {brief.scene}",
-            "width": brief.width,
-            "height": brief.height,
-            "fps": brief.fps,
+            "width": job_w,
+            "height": job_h,
+            "fps": job_fps,
             "num_frames": need_frames,
-            "ext": ".mp4",
+            "ext": ".png" if s.kind == "image" else ".mp4",
             "inputs": job_inputs,
         })
     if brief.music is not None and brief.music.provider in ("ace_step", "diffrhythm", "auto") and brief.music.source is None:
         total_s = sum(s.seconds for s in (brief.hooks[0], *brief.shots))
         jobs.append({
-            "job_id": "music",
+            "job_id": "music_bed",
             "kind": "music",
             "provider": brief.music.provider,
             "prompt": brief.music.prompt or brief.meta.title,
@@ -218,23 +232,33 @@ def execute_batch_manifest(work_dir: Path, runner: Callable[[dict[str, Any], Pat
     work = Path(work_dir)
     manifest = json.loads((work / "batch_manifest.json").read_text(encoding="utf-8"))
     out = work / "outputs"
+    if work.is_symlink() or out.is_symlink():
+        raise BackendError("refusing to execute batch inside symlink directory")
     out.mkdir(parents=True, exist_ok=True)
+    out_resolved = out.resolve()
     files_sha: dict[str, str] = {}
     skipped: list[str] = []
     ran: list[str] = []
 
     for job in manifest.get("jobs", []):
-        jid = str(job["job_id"])
-        ext = str(job.get("ext", ".mp4"))
+        jid = str(job.get("job_id", ""))
+        ext = str(job.get("ext", ".mp4")).lower()
+        if not _SAFE_ID_RX.fullmatch(jid):
+            raise BackendError(f"unsafe batch job_id rejected: {jid!r}")
+        if ext not in ALLOWED_IMPORT_EXTS:
+            raise BackendError(f"unsupported batch job extension rejected: {ext!r}")
         final_p = out / f"{jid}{ext}"
         rcpt_p = out / f"{jid}{ext}.receipt.json"
+        part_p = out / f"{jid}.part{ext}"
+        for cand in (final_p, rcpt_p, part_p):
+            if cand.is_symlink() or not cand.resolve().is_relative_to(out_resolved):
+                raise BackendError(f"batch path escapes outputs directory: {jid!r}")
         if final_p.is_file() and rcpt_p.is_file():
             rcpt = json.loads(rcpt_p.read_text(encoding="utf-8"))
             if rcpt.get("sha256") == sha256_file(final_p):
                 files_sha[final_p.name] = rcpt["sha256"]
                 skipped.append(jid)
                 continue
-        part_p = out / f"{jid}.part{ext}"
         try:
             runner(job, part_p)
             if not part_p.is_file():

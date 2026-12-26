@@ -171,7 +171,7 @@ class Workspace:
         if isinstance(x, Path):
             return self.path(str(x))
         if isinstance(x, dict):
-            return {k: self._inside(v, loose or k in ("params", "job", "suite")) for k, v in x.items()}
+            return {k: self._inside(v, loose or k in ("params", "job", "suite", "fetch")) for k, v in x.items()}
         if isinstance(x, (list, tuple)):
             return [self._inside(v, loose) for v in x]
         if loose and isinstance(x, str):
@@ -249,6 +249,17 @@ class Workspace:
                 "note": "A plan, not a film. " + ("The storyboard is sample material under your title; write your own shots in brief.json. " if a.template else "")
                 + "Render it with reelforge autopilot BRIEF.json in a terminal."}
 
+    def _check_timeline_media(self, tl) -> None:
+        """Verify every video/matte/audio/split_stream path referenced by a Timeline via is_media() before FFmpeg."""
+        paths = [
+            *(c.source for c in tl.cuts),
+            *(c.matte for c in tl.cuts if c.matte),
+            *((tl.audio,) if tl.audio else ()),
+            *((tl.split_stream.source,) if getattr(tl, "split_stream", None) else ()),
+        ]
+        for p in dict.fromkeys(paths):
+            self.media(p)
+
     def assemble(self, a: AssembleArgs) -> dict:
         from reelforge.media import atomic_write_json
         from reelforge.pipeline.autopilot import DEMO, Autopilot, Brief
@@ -259,8 +270,7 @@ class Workspace:
             return {"status": r["status"], "error_code": r["error_code"], "stages": [{k: s[k] for k in ("name", "status", "detail")} for s in r["stages"]],
                     "film": self.rel(out / "film_A.mp4"), "files": self.files(out)}
         tl = self.load(Timeline, a.timeline)
-        for p in dict.fromkeys((*(c.source for c in tl.cuts), *(c.matte for c in tl.cuts if c.matte), *((tl.audio,) if tl.audio else ()))):
-            self.media(p)
+        self._check_timeline_media(tl)
         voice, words = a.voice and self.media(a.voice), a.words and self.file(a.words)
         out = self.folder(a.out)
         film = out / "film.mp4"
@@ -274,6 +284,8 @@ class Workspace:
         from reelforge.post.master_assembler import Timeline
         from reelforge.qa import hook_gate, structure_gate, vqa_gate
         film, tl = self.media(a.video), self.load(Timeline, a.timeline) if a.timeline else None
+        if tl is not None:
+            self._check_timeline_media(tl)
         info = probe(film)
         num, den = map(int, info["fps"].split("/"))
         want = {"width": tl.width, "height": tl.height, "fps": tl.fps, "total_frames": tl.total_frames} if tl else \

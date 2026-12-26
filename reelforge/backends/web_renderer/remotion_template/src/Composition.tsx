@@ -62,10 +62,18 @@ export type ReelForgeTimelineProps = {
 const Title: React.FC<{ text: string }> = ({ text }) => {
   const frame = useCurrentFrame();
   const { width, height, durationInFrames } = useVideoConfig();
-  const opacity = interpolate(frame, [6, 14, durationInFrames - 14, durationInFrames - 6], [0, 1, 1, 0], {
-    extrapolateLeft: "clamp",
-    extrapolateRight: "clamp",
-  });
+  const fade = Math.max(1, Math.floor(durationInFrames / 4));
+  const opacity =
+    durationInFrames <= 2
+      ? 1
+      : interpolate(
+          frame,
+          durationInFrames >= 29
+            ? [6, 14, durationInFrames - 14, durationInFrames - 6]
+            : [0, fade, durationInFrames - fade, durationInFrames],
+          [0, 1, 1, 0],
+          { extrapolateLeft: "clamp", extrapolateRight: "clamp" },
+        );
   const size = Math.min(width, height) * 0.06;
   return (
     <AbsoluteFill style={{ padding: `${height * 0.12}px ${width * 0.12}px ${height * 0.2}px ${width * 0.08}px`, justifyContent: "flex-end", alignItems: "center" }}>

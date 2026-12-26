@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -74,7 +75,18 @@ from reelforge.orchestration.cpm_dag import Task, critical_path, index, schedule
 from reelforge.post import audio_master, compose, subtitles
 from reelforge.post.audio_master import ShotFoley
 from reelforge.post.grade import Look
-from reelforge.post.master_assembler import Backing, BrandOverlay, Card, Chapter, Cut, Timeline, assemble, find_font
+from reelforge.post.master_assembler import (
+    Backing,
+    BrandOverlay,
+    Card,
+    Chapter,
+    Cut,
+    SpeedRampSpec,
+    SplitStreamSpec,
+    Timeline,
+    assemble,
+    find_font,
+)
 from reelforge.post.transitions import Transition
 from reelforge.publish import Meta, publish_all
 from reelforge.publish.package import FilmChangedError
@@ -97,6 +109,16 @@ ENGINES = {"fx": ("procedural", "canvas2d", "threejs", "manim"), "scene3d": ("bl
 # Live instant video engines eligible for StylePack auto-upgrade (excludes offline-only colab when ready() is None)
 LIVE_VIDEO_ENGINES: tuple[str, ...] = ("comfy_remote", "swarmui", "fal_video", "http_job", "diffusers_local", "comfy_local")
 LIVE_T2I_ENGINES: tuple[str, ...] = ("comfy_remote", "swarmui", "comfy_local", "diffusers_local")
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _broll_asset_id(path: Path) -> str:
@@ -201,9 +223,10 @@ class BriefShot(Quiet):
     continuity_from_prev: bool = False
     keep_native_audio: bool = False
     retake: RetakeSpec | None = None
+    speed_ramp: SpeedRampSpec | None = None
     NEW: ClassVar[frozenset[str]] = frozenset({
         "stock_query", "transition", "card_size", "fetch", "characters", "product", "cadence", "keyframe_engine",
-        "lipsync", "matte", "card_layer", "camera_spec", "continuity_from_prev", "keep_native_audio", "retake",
+        "lipsync", "matte", "card_layer", "camera_spec", "continuity_from_prev", "keep_native_audio", "retake", "speed_ramp",
     })
 
     @model_validator(mode="after")
@@ -274,9 +297,10 @@ class Brief(Quiet, Versioned):
     enhance: EnhanceSpec | None = None
     broll_dir: Path | None = None
     auto_beatsync: bool = False
+    split_stream: SplitStreamSpec | None = None
     NEW: ClassVar[frozenset[str]] = frozenset({
         "voiceover", "look", "characters", "chapters", "style", "safe_area", "products", "foley", "brand",
-        "music", "enhance", "broll_dir", "auto_beatsync",
+        "music", "enhance", "broll_dir", "auto_beatsync", "split_stream",
     })
 
     @model_validator(mode="after")
@@ -312,7 +336,7 @@ class Brief(Quiet, Versioned):
         def named(shot: BriefShot, name: str) -> BriefShot:
             if shot.id:
                 return shot
-            free = next(x for x in (name, *(f"{name}-{i}" for i in range(2, 10**6))) if x not in used)
+            free = next(x for x in itertools.chain((name,), (f"{name}-{i}" for i in range(2, 10**6))) if x not in used)
             used.add(free)
             return shot.model_copy(update={"id": free})
 
@@ -361,12 +385,13 @@ class Brief(Quiet, Versioned):
                     base_aid = _broll_asset_id(p)
                     broll_assets.add(base_aid)
                     broll_assets.add(f"{base_aid[:55]}-{sha256_file(p)[:8]}")
+        split_assets = {"split-stream"} if self.split_stream is not None else set()
         names = [a.asset_id for a in self.assets]
         known_assets = (
             {x for s in shots for x in s.asset_ids().values()}
             | {self.audio_id}
             | {v.asset_id for v in voices}
-            | char_assets | foley_assets | music_assets | enhance_assets | broll_assets
+            | char_assets | foley_assets | music_assets | enhance_assets | broll_assets | split_assets
         )
         if bad := set(names) - known_assets:
             raise ValueError(f"assets describes {sorted(bad)}, but nothing in the brief has that id")
@@ -749,7 +774,7 @@ class Autopilot:
         look = self.b.voiceover.captions
         subtitles.write(
             new, self.out, f"subtitles_{v}", self.b.width, self.b.height, safe_area=self.effective_safe_area,
-            **(look.model_dump(include={"color", "highlight_color", "size", "position", "speaker_colors", "keywords", "keyword_color"}) if look else {}),
+            **(look.model_dump(include={"color", "highlight_color", "size", "position", "speaker_colors", "keywords", "keyword_color", "max_words_per_cue"}) if look else {}),
         )
 
     def keyframe_path(self, k: str) -> Path:
@@ -757,8 +782,7 @@ class Autopilot:
         return self.out / "clips" / f"{self.twin.get(k, k)}-keyframe.png"
 
     def keyframe_mark(self, k: str) -> dict:
-        f = self.out / "clips" / f"{self.twin.get(k, k)}-keyframe.done.json"
-        return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+        return _read_json(self.out / "clips" / f"{self.twin.get(k, k)}-keyframe.done.json")
 
     def keyframe_job(self, k: str) -> JobSpec:
         """Build the Stage 3a T2I keyframe JobSpec for a shot with keyframe_engine."""
@@ -789,32 +813,18 @@ class Autopilot:
     def job(self, k: str, engine: str) -> JobSpec:
         """The job of a shot as this engine can deliver it. Its clip is cut and converted to the film afterwards."""
         s = self.shots[k]
-        if s.start:
-            frames = {"frames": StartEndFrameSpec.lock(s.start.path, s.end.path if s.end else None)}
-        elif s.keyframe_engine:
-            kf_png = self.out / "clips" / f"{k}-keyframe.png"
-            if kf_png.is_file():
-                frames = {"frames": StartEndFrameSpec.lock(kf_png, s.end.path if s.end else None)}
-            else:
-                frames = {"frames": StartEndFrameSpec(
-                    start=kf_png,
-                    start_sha256="0" * 64,
-                    end=s.end.path if s.end else None,
-                    end_sha256=sha256_file(s.end.path) if s.end else None,
-                )}
-        elif k in self.continuity_prev:
-            prev_png = self.out / "clips" / f"{k}-prev-last.png"
-            if prev_png.is_file():
-                frames = {"frames": StartEndFrameSpec.lock(prev_png, s.end.path if s.end else None)}
-            else:
-                frames = {"frames": StartEndFrameSpec(
-                    start=prev_png,
-                    start_sha256="0" * 64,
-                    end=s.end.path if s.end else None,
-                    end_sha256=sha256_file(s.end.path) if s.end else None,
-                )}
-        else:
+        end_p = s.end.path if s.end else None
+        start_p = s.start.path if s.start else (
+            self.out / "clips" / f"{k}-keyframe.png" if s.keyframe_engine else (
+                self.out / "clips" / f"{k}-prev-last.png" if k in self.continuity_prev else None
+            )
+        )
+        if start_p is None:
             frames = {}
+        elif start_p.is_file():
+            frames = {"frames": StartEndFrameSpec.lock(start_p, end_p)}
+        else:
+            frames = {"frames": StartEndFrameSpec(start=start_p, start_sha256="0" * 64, end=end_p, end_sha256=sha256_file(end_p) if end_p else None)}
         char_refs = tuple(ref for cid in s.characters if (ch := self.characters.get(cid)) for ref in (ch.reference_image, ch.style_anchor) if ref)
         refs = {"refs": char_refs} if char_refs else {}
         count, fps = native(engine, s.kind, s.params, self.need(k), self.b.fps)
@@ -1062,8 +1072,7 @@ class Autopilot:
 
     def mark(self, k: str) -> dict:
         """What this pipeline noted when it rendered the shot. Empty for a clip that was put there by hand."""
-        f = self.out / "clips" / f"{self.twin.get(k, k)}.done.json"
-        return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+        return _read_json(self.out / "clips" / f"{self.twin.get(k, k)}.done.json")
 
     def _extract_last_frame(self, video_path: Path, out_png: Path, *, target_time_s: float | None = None, target_frame: int | None = None) -> Path:
         """Deterministically extract the cut-boundary last visible frame PNG of video_path via FFmpeg with SHA-256 cache."""
@@ -1080,13 +1089,9 @@ class Autopilot:
         else:
             frame_idx = src_frames - 1
         mark_p = out_png.with_suffix(".done.json")
-        if out_png.is_file() and mark_p.is_file():
-            try:
-                old = json.loads(mark_p.read_text(encoding="utf-8"))
-                if old.get("source_sha256") == src_sha and old.get("frame_idx") == frame_idx and old.get("png_sha256") == sha256_file(out_png):
-                    return out_png
-            except (OSError, ValueError):
-                pass
+        old = _read_json(mark_p)
+        if out_png.is_file() and old.get("source_sha256") == src_sha and old.get("frame_idx") == frame_idx and old.get("png_sha256") == sha256_file(out_png):
+            return out_png
         out_png.parent.mkdir(parents=True, exist_ok=True)
         part = out_png.with_name(f"{out_png.stem}.part.png")
         try:
@@ -1112,41 +1117,32 @@ class Autopilot:
             return
         from reelforge.post import enhance as enh_mod
 
-        need_up = enh.upscale_provider != "none"
-        need_vfi = enh.vfi_provider != "none"
-        up_url = os.environ.get("REELFORGE_UPSCALE_URL", "").strip() or os.environ.get("REELFORGE_ENHANCE_URL", "").strip()
-        vfi_url = os.environ.get("REELFORGE_VFI_URL", "").strip() or os.environ.get("REELFORGE_ENHANCE_URL", "").strip()
+        need_up, need_vfi = enh.upscale_provider != "none", enh.vfi_provider != "none"
+        shared_url = os.environ.get("REELFORGE_ENHANCE_URL", "").strip()
+        up_url = os.environ.get("REELFORGE_UPSCALE_URL", "").strip() or shared_url
+        vfi_url = os.environ.get("REELFORGE_VFI_URL", "").strip() or shared_url
         key_env = "REELFORGE_ENHANCE_KEY" if os.environ.get("REELFORGE_ENHANCE_KEY", "").strip() else ""
 
         class _CloudUpscaleAdapter(enh_mod.SeedVR2UpscaleAdapter):
-            provider_id = "cloud"
-            model_key = "cloud"
-            route_path = "/v1/upscale/cloud"
+            provider_id, model_key, route_path = "cloud", "cloud", "/v1/upscale/cloud"
 
         class _CloudVFIAdapter(enh_mod.PracticalRIFEAdapter):
-            provider_id = "cloud"
-            model_key = "cloud"
-            route_path = "/v1/vfi/cloud"
+            provider_id, model_key, route_path = "cloud", "cloud", "/v1/vfi/cloud"
+
+        up_map = {"seedvr2": enh_mod.SeedVR2UpscaleAdapter, "realesrgan": enh_mod.RealESRGANUpscaleAdapter, "cloud": _CloudUpscaleAdapter}
+        vfi_map = {"practical_rife": enh_mod.PracticalRIFEAdapter, "cloud": _CloudVFIAdapter}
 
         for k in unique_shots:
             base_src = self.lipsync_media.get(k, self.clip(k))
-            enh_clip = clips / f"{k}.enhance.mp4"
-            enh_mark = clips / f"{k}.enhance.json"
-            if enh_clip.is_file() and enh_mark.is_file():
-                try:
-                    rec = json.loads(enh_mark.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    rec = {}
-                if (
-                    isinstance(rec, dict)
-                    and rec.get("sha256") == sha256_file(enh_clip)
-                    and rec.get("upscale_provider") == enh.upscale_provider
-                    and rec.get("vfi_provider") == enh.vfi_provider
-                    and (not rec.get("source_sha256") or rec.get("source_sha256") == sha256_file(base_src))
-                ):
-                    self.enhanced_media[k] = enh_clip
-                    self.enhance_receipts[k] = rec
-                    continue
+            enh_clip, enh_mark = clips / f"{k}.enhance.mp4", clips / f"{k}.enhance.json"
+            rec = _read_json(enh_mark)
+            if (
+                enh_clip.is_file() and rec.get("sha256") == sha256_file(enh_clip)
+                and rec.get("upscale_provider") == enh.upscale_provider and rec.get("vfi_provider") == enh.vfi_provider
+                and (not rec.get("source_sha256") or rec.get("source_sha256") == sha256_file(base_src))
+            ):
+                self.enhanced_media[k], self.enhance_receipts[k] = enh_clip, rec
+                continue
             if not self.submit or (need_up and not up_url) or (need_vfi and not vfi_url):
                 waiting[f"{k}-enhance"] = (
                     f"enhance: run again with --submit and REELFORGE_ENHANCE_URL, "
@@ -1154,149 +1150,87 @@ class Autopilot:
                 )
                 continue
             try:
-                up_adapter = None
-                if need_up:
-                    up_cls = {
-                        "seedvr2": enh_mod.SeedVR2UpscaleAdapter,
-                        "realesrgan": enh_mod.RealESRGANUpscaleAdapter,
-                        "cloud": _CloudUpscaleAdapter,
-                    }[enh.upscale_provider]
-                    up_adapter = up_cls(up_url, api_key_env=key_env)
-                vfi_adapter = None
-                if need_vfi:
-                    vfi_cls = {
-                        "practical_rife": enh_mod.PracticalRIFEAdapter,
-                        "cloud": _CloudVFIAdapter,
-                    }[enh.vfi_provider]
-                    vfi_adapter = vfi_cls(vfi_url, api_key_env=key_env)
                 res = enh_mod.enhance_shot_clip(
-                    base_src,
-                    enh_clip,
-                    target_width=self.b.width,
-                    target_height=self.b.height,
-                    target_fps=self.b.fps,
-                    target_frames=self.need(k),
-                    scale=enh.target_scale if need_up else 1,
-                    vfi_fps=(enh.target_fps or self.b.fps) if need_vfi else None,
-                    upscale_adapter=up_adapter,
-                    vfi_adapter=vfi_adapter,
+                    base_src, enh_clip, target_width=self.b.width, target_height=self.b.height,
+                    target_fps=self.b.fps, target_frames=self.need(k),
+                    scale=enh.target_scale if need_up else 1, vfi_fps=(enh.target_fps or self.b.fps) if need_vfi else None,
+                    upscale_adapter=up_map[enh.upscale_provider](up_url, api_key_env=key_env) if need_up else None,
+                    vfi_adapter=vfi_map[enh.vfi_provider](vfi_url, api_key_env=key_env) if need_vfi else None,
                 )
             except (BackendError, ValueError, OSError) as e:
                 waiting[f"{k}-enhance"] = f"enhance: {e}"
                 continue
             receipt = {
-                "shot_id": k,
-                "source_sha256": sha256_file(base_src),
-                "sha256": res["sha256"],
-                "upscale_provider": enh.upscale_provider,
-                "target_scale": enh.target_scale,
-                "vfi_provider": enh.vfi_provider,
-                "target_fps": enh.target_fps,
-                "steps": res["steps"],
-                "status": "HOLD",
+                "shot_id": k, "source_sha256": sha256_file(base_src), "sha256": res["sha256"],
+                "upscale_provider": enh.upscale_provider, "target_scale": enh.target_scale,
+                "vfi_provider": enh.vfi_provider, "target_fps": enh.target_fps, "steps": res["steps"], "status": "HOLD",
             }
             atomic_write_json(enh_mark, receipt)
-            self.enhanced_media[k] = enh_clip
-            self.enhance_receipts[k] = receipt
+            self.enhanced_media[k], self.enhance_receipts[k] = enh_clip, receipt
+
+    def _resolve_lipsync_audio(self, clips: Path, k: str, s: BriefShot) -> Path | None:
+        if s.lipsync and s.lipsync.audio_source is not None and s.lipsync.audio_source.path.is_file():
+            return s.lipsync.audio_source.path
+        orig_sid, owner_v = (k.split("__v", 1) if "__v" in k else (k, ""))
+        if owner_v not in self.timing:
+            owner_v = next((v for v in self.variants if any(st.id == orig_sid for st in self.timing[v].shots)), self.variant)
+        matched = [p for seg in self.voices.values() if seg.shot_id == orig_sid and (p := self.out / "voice" / f"{seg.id}.wav").is_file()]
+        vo_wav = self.out / f"voiceover_{owner_v}.wav"
+        if len(matched) > 1 and vo_wav.is_file():
+            shot_t = next((st for st in self.timing[owner_v].shots if st.id == orig_sid), None)
+            if shot_t is not None:
+                sliced = clips / f"{k}.lipsync_audio.wav"
+                run_media([
+                    tool("ffmpeg"), "-v", "error", "-y", "-nostdin", "-ss", f"{shot_t.first / self.b.fps:.6f}",
+                    "-t", f"{shot_t.frames / self.b.fps:.6f}", "-i", str(vo_wav), "-c:a", "pcm_s16le", str(sliced),
+                ], out=sliced)
+                return sliced
+        return matched[0] if len(matched) == 1 else (vo_wav if vo_wav.is_file() else None)
 
     def _run_lipsync_stage(self, clips: Path, unique_shots: list[str], waiting: dict[str, str]) -> None:
         """Run optional audio-driven lip-sync adapters when --submit and endpoint URL are configured."""
         from reelforge.post import lipsync_adapters as ls_mod
 
+        providers = (
+            ("echomimic", "REELFORGE_ECHOMIMIC_URL", ls_mod.EchoMimicAdapter),
+            ("infinitetalk", "REELFORGE_INFINITETALK_URL", ls_mod.InfiniteTalkAdapter),
+            ("liveportrait", "REELFORGE_LIVEPORTRAIT_URL", ls_mod.LivePortraitAdapter),
+        )
+        generic_url = os.environ.get("REELFORGE_LIPSYNC_URL", "").strip()
         for k in unique_shots:
             s = self.shots[k]
             if not (s.lipsync and s.lipsync.enabled):
                 continue
-            ls_clip = clips / f"{k}.lipsync.mp4"
-            ls_mark = clips / f"{k}.lipsync.json"
+            ls_clip, ls_mark = clips / f"{k}.lipsync.mp4", clips / f"{k}.lipsync.json"
             if ls_clip.is_file():
                 self.lipsync_media[k] = ls_clip
-                if ls_mark.is_file():
-                    try:
-                        self.lipsync_receipts[k] = json.loads(ls_mark.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        pass
+                if rec := _read_json(ls_mark):
+                    self.lipsync_receipts[k] = rec
                 continue
             if not self.submit:
-                continue  # preserve offline demo / rights-closure behavior when submit=False
-            generic_url = os.environ.get("REELFORGE_LIPSYNC_URL", "").strip()
+                continue
             prov = s.lipsync.provider
-            if prov == "echomimic":
-                url = os.environ.get("REELFORGE_ECHOMIMIC_URL", "").strip() or generic_url
-                adapter_cls = ls_mod.EchoMimicAdapter
-            elif prov == "infinitetalk":
-                url = os.environ.get("REELFORGE_INFINITETALK_URL", "").strip() or generic_url
-                adapter_cls = ls_mod.InfiniteTalkAdapter
-            elif prov == "liveportrait":
-                url = os.environ.get("REELFORGE_LIVEPORTRAIT_URL", "").strip() or generic_url
-                adapter_cls = ls_mod.LivePortraitAdapter
+            if match := next(((env, cls) for name, env, cls in providers if name == prov), None):
+                url, adapter_cls = os.environ.get(match[0], "").strip() or generic_url, match[1]
             else:
-                if u := os.environ.get("REELFORGE_ECHOMIMIC_URL", "").strip():
-                    url, adapter_cls = u, ls_mod.EchoMimicAdapter
-                elif u := os.environ.get("REELFORGE_INFINITETALK_URL", "").strip():
-                    url, adapter_cls = u, ls_mod.InfiniteTalkAdapter
-                elif u := os.environ.get("REELFORGE_LIVEPORTRAIT_URL", "").strip():
-                    url, adapter_cls = u, ls_mod.LivePortraitAdapter
-                else:
-                    url, adapter_cls = generic_url, ls_mod.EchoMimicAdapter
+                url, adapter_cls = next(((u, cls) for _, env, cls in providers if (u := os.environ.get(env, "").strip())), (generic_url, ls_mod.EchoMimicAdapter))
             if not url:
                 waiting[f"{k}-lipsync"] = f"lipsync: set REELFORGE_LIPSYNC_URL with --submit, or put clips/{k}.lipsync.mp4"
                 continue
-            audio_p: Path | None = None
-            if s.lipsync.audio_source is not None and s.lipsync.audio_source.path.is_file():
-                audio_p = s.lipsync.audio_source.path
-            else:
-                if "__v" in k:
-                    orig_sid, owner_v = k.split("__v", 1)
-                    if owner_v not in self.timing:
-                        owner_v = self.variant
-                else:
-                    orig_sid = k
-                    owner_v = next(
-                        (v for v in self.variants if any(st.id == orig_sid for st in self.timing[v].shots)),
-                        self.variant,
-                    )
-                matched_wavs = [
-                    self.out / "voice" / f"{seg.id}.wav"
-                    for seg in self.voices.values()
-                    if seg.shot_id == orig_sid and (self.out / "voice" / f"{seg.id}.wav").is_file()
-                ]
-                vo_wav = self.out / f"voiceover_{owner_v}.wav"
-                if len(matched_wavs) > 1 and vo_wav.is_file():
-                    shot_t = next((st for st in self.timing[owner_v].shots if st.id == orig_sid), None)
-                    if shot_t is not None:
-                        sliced = clips / f"{k}.lipsync_audio.wav"
-                        run_media([
-                            tool("ffmpeg"), "-v", "error", "-y", "-nostdin",
-                            "-ss", f"{shot_t.first / self.b.fps:.6f}",
-                            "-t", f"{shot_t.frames / self.b.fps:.6f}",
-                            "-i", str(vo_wav), "-c:a", "pcm_s16le", str(sliced),
-                        ], out=sliced)
-                        audio_p = sliced
-                elif len(matched_wavs) == 1:
-                    audio_p = matched_wavs[0]
-                elif vo_wav.is_file():
-                    audio_p = vo_wav
-            if audio_p is None:
+            if (audio_p := self._resolve_lipsync_audio(clips, k, s)) is None:
                 waiting[f"{k}-lipsync"] = f"lipsync: provide lipsync.audio_source or narration for {k}, or put clips/{k}.lipsync.mp4"
                 continue
             face_or_video = s.lipsync.face_ref.path if (s.lipsync.face_ref is not None and s.lipsync.face_ref.path.is_file()) else self.clip(k)
             try:
                 res = adapter_cls(base_url=url).animate(
-                    face_or_video,
-                    audio_p,
-                    ls_clip,
-                    consent_recorded=s.lipsync.consent_recorded,
-                    detector=s.lipsync.detector,
-                    fps=self.b.fps,
-                    run_qa=False,
+                    face_or_video, audio_p, ls_clip, consent_recorded=s.lipsync.consent_recorded,
+                    detector=s.lipsync.detector, fps=self.b.fps, run_qa=False,
                 )
             except (BackendError, ValueError, OSError) as e:
                 waiting[f"{k}-lipsync"] = f"lipsync: {e}"
                 continue
             atomic_write_json(ls_mark, res)
-            self.lipsync_media[k] = ls_clip
-            self.lipsync_receipts[k] = res
+            self.lipsync_media[k], self.lipsync_receipts[k] = ls_clip, res
 
     def render(self) -> dict:
         clips = self.out / "clips"
@@ -1531,7 +1465,8 @@ class Autopilot:
             use_matte = matte_p if ((s.matte or s.card_layer == "behind_subject") and matte_p.is_file()) else None
             cuts.append(Cut(id=t.id, first=t.first, last=t.last, source=self.media.get(rk, self.clip(rk)),
                             enter=s.enter, transition=s.transition, camera=s.camera, cadence=s.cadence,
-                            matte=use_matte, matte_sha256=sha256_file(use_matte) if use_matte else None))
+                            matte=use_matte, matte_sha256=sha256_file(use_matte) if use_matte else None,
+                            speed_ramp=s.speed_ramp))
             if s.card:
                 inset = min(2, n // 8)
                 cards.append(Card(text=s.card, first=t.first + inset, last=t.last - inset, position=s.card_position, backing=s.card_style,
@@ -1540,13 +1475,17 @@ class Autopilot:
         voice = self.timing[variant].voice
         if voice and (look := self.b.voiceover.captions):
             c_ends = self.card_ends.get(variant, {})
+            cap_kw = look.model_dump()
+            if "max_words_per_cue" not in Card.model_fields:
+                cap_kw.pop("max_words_per_cue", None)
             cards += [Card(mode="karaoke", words=self.words(variant), first=round(x.start_s * self.b.fps),
                            last=max(round(x.start_s * self.b.fps), round(c_ends.get(x.id, x.end_s) * self.b.fps) - 1),
-                           second_line=self.voices[x.id].second_line, **look.model_dump()) for x in voice]
+                           second_line=self.voices[x.id].second_line, **cap_kw) for x in voice]
         tl = Timeline(
             width=self.b.width, height=self.b.height, fps=self.b.fps, total_frames=self.total,
             cuts=tuple(cuts), cards=tuple(cards), safe_area=self.effective_safe_area,
             audio=audio, look=self.effective_look, chapters=self.b.chapters, brand=self.b.brand,
+            split_stream=self.b.split_stream,
             audio_loop=bool(self.b.audio and self.b.audio_loop and not voice),
             sync_evidence="measured" if self.b.audio else "by_construction",
         )
@@ -1649,45 +1588,33 @@ class Autopilot:
             resolved_bed = bed_out
         elif music.provider in ("ace_step", "diffrhythm", "http"):
             if bed_out.is_file():
-                rec: dict[str, Any] = {}
-                if bed_mark.is_file():
-                    try:
-                        rec = json.loads(bed_mark.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        rec = {}
+                rec = _read_json(bed_mark)
                 if not rec or rec.get("sha256") != sha256_file(bed_out):
                     rec = {"provider": music.provider, "path": str(bed_out), "sha256": sha256_file(bed_out), "origin": "provided"}
-                self.music_bed_path = bed_out
-                self.music_receipt = rec
-                resolved_bed = bed_out
+                self.music_bed_path, self.music_receipt, resolved_bed = bed_out, rec, bed_out
             elif self.submit:
                 prompt = music.prompt.strip() or f"{self.b.meta.title} {music.mood or self.audio_mood} instrumental".strip()
-                gen_s = max(4.0, total_s)
-                if music.provider == "ace_step":
-                    url = os.environ.get("REELFORGE_ACESTEP_URL", "").strip()
-                    adapter = ma.ACEStepMusicAdapter(url) if url else None
-                elif music.provider == "diffrhythm":
-                    url = os.environ.get("REELFORGE_DIFFRHYTHM_URL", "").strip()
-                    adapter = ma.DiffRhythmMusicAdapter(url) if url else None
-                else:
-                    url = (
+                url_map = {
+                    "ace_step": (os.environ.get("REELFORGE_ACESTEP_URL", "").strip(), ma.ACEStepMusicAdapter),
+                    "diffrhythm": (os.environ.get("REELFORGE_DIFFRHYTHM_URL", "").strip(), ma.DiffRhythmMusicAdapter),
+                    "http": (
                         os.environ.get("REELFORGE_MUSIC_URL", "").strip()
                         or os.environ.get("REELFORGE_ACESTEP_URL", "").strip()
-                        or os.environ.get("REELFORGE_DIFFRHYTHM_URL", "").strip()
-                    )
-                    adapter = ma.ACEStepMusicAdapter(url) if url else None
-                if adapter is None:
+                        or os.environ.get("REELFORGE_DIFFRHYTHM_URL", "").strip(),
+                        ma.ACEStepMusicAdapter,
+                    ),
+                }
+                m_url, m_cls = url_map[music.provider]
+                if not m_url:
                     waiting["music"] = f"{music.provider}: set music endpoint URL with --submit, or put the music bed at clips/music_bed.wav"
                     return None, waiting
                 try:
-                    rec = adapter.generate(prompt, bed_out, seconds=gen_s, lyrics=music.lyrics, instrumental=music.instrumental, seed=self.b.seed)
+                    rec = m_cls(m_url).generate(prompt, bed_out, seconds=max(4.0, total_s), lyrics=music.lyrics, instrumental=music.instrumental, seed=self.b.seed)
                 except (BackendError, ValueError, OSError) as e:
                     waiting["music"] = f"{music.provider}: {e}"
                     return None, waiting
                 atomic_write_json(bed_mark, rec)
-                self.music_bed_path = bed_out
-                self.music_receipt = rec
-                resolved_bed = bed_out
+                self.music_bed_path, self.music_receipt, resolved_bed = bed_out, rec, bed_out
             else:
                 waiting["music"] = f"{music.provider}: run again with --submit and endpoint configured, or put the music bed at clips/music_bed.wav"
                 return None, waiting
@@ -1695,37 +1622,20 @@ class Autopilot:
             if errors := music.source.errors():
                 raise ValueError(f"music: {'; '.join(errors)}")
             audio_master.prepare_bed(music.source.path, bed_out, total_s=total_s, loop=True)
-            self.music_bed_path = bed_out
-            self.music_receipt = {
-                "provider": music.provider,
-                "source_sha256": sha256_file(music.source.path),
-                "bed_sha256": sha256_file(bed_out),
-                "origin": "provided",
-            }
-            resolved_bed = bed_out
+            self.music_bed_path, resolved_bed = bed_out, bed_out
+            self.music_receipt = {"provider": music.provider, "source_sha256": sha256_file(music.source.path), "bed_sha256": sha256_file(bed_out), "origin": "provided"}
 
         if music.stem_split:
-            stem_out = clips / "music_stem.no_vocals.wav"
-            stem_mark = clips / "music_stem.json"
+            stem_out, stem_mark = clips / "music_stem.no_vocals.wav", clips / "music_stem.json"
             if stem_out.is_file():
-                srec: dict[str, Any] = {}
-                if stem_mark.is_file():
-                    try:
-                        srec = json.loads(stem_mark.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        srec = {}
+                srec = _read_json(stem_mark)
                 if not srec or srec.get("sha256") != sha256_file(stem_out):
                     dm_lic = model_license("demucs_htdemucs")
                     srec = {
-                        "provider": "demucs_htdemucs",
-                        "stem": "no_vocals",
-                        "path": str(stem_out),
-                        "sha256": sha256_file(stem_out),
+                        "provider": "demucs_htdemucs", "stem": "no_vocals", "path": str(stem_out), "sha256": sha256_file(stem_out),
                         "rights": {"commercial_use": dm_lic.commercial_use, "license_id": dm_lic.license_id, "caveat": dm_lic.note},
                     }
-                self.stem_receipt = srec
-                self.music_bed_path = stem_out
-                resolved_bed = stem_out
+                self.stem_receipt, self.music_bed_path, resolved_bed = srec, stem_out, stem_out
             elif self.submit and (dm_url := os.environ.get("REELFORGE_DEMUCS_URL", "").strip()):
                 src_for_stem = resolved_bed or (music.source.path if music.source is not None else None)
                 if src_for_stem is None or not src_for_stem.is_file():
@@ -1733,25 +1643,52 @@ class Autopilot:
                     return None, waiting
                 try:
                     srec = ma.DemucsStemAdapter(dm_url).separate(src_for_stem, clips, stem="no_vocals")
-                    got_p = Path(srec["path"])
-                    if got_p.resolve() != stem_out.resolve():
+                    if (got_p := Path(srec["path"])).resolve() != stem_out.resolve():
                         os.replace(got_p, stem_out)
-                        srec["path"] = str(stem_out)
-                        srec["sha256"] = sha256_file(stem_out)
+                        srec |= {"path": str(stem_out), "sha256": sha256_file(stem_out)}
                 except (BackendError, OSError) as e:
                     waiting["music-stem"] = f"demucs_htdemucs: {e}"
                     return None, waiting
                 atomic_write_json(stem_mark, srec)
-                self.stem_receipt = srec
-                self.music_bed_path = stem_out
-                resolved_bed = stem_out
+                self.stem_receipt, self.music_bed_path, resolved_bed = srec, stem_out, stem_out
             else:
-                waiting["music-stem"] = (
-                    "demucs_htdemucs: run again with --submit and REELFORGE_DEMUCS_URL, "
-                    "or put the separated stem at clips/music_stem.no_vocals.wav"
-                )
+                waiting["music-stem"] = "demucs_htdemucs: run again with --submit and REELFORGE_DEMUCS_URL, or put the separated stem at clips/music_stem.no_vocals.wav"
                 return None, waiting
         return resolved_bed, waiting
+
+    def _resolve_v2a_foley(self, cue: ShotFoley, v: str, shot_id: str) -> ShotFoley:
+        """Optionally synthesize shot-aligned V2A Foley via Talker-T2AV (L1) or HunyuanVideo-Foley when --submit & endpoint are set."""
+        if cue.source is not None or not self.submit:
+            return cue
+        pref = os.environ.get("REELFORGE_V2A_FOLEY_PROVIDER", "").strip().lower()
+        t_url = os.environ.get("REELFORGE_TALKER_T2AV_URL", "").strip()
+        h_url = os.environ.get("REELFORGE_HUNYUAN_FOLEY_URL", "").strip()
+        if pref == "hunyuan_foley" and h_url:
+            prov, url = "hunyuan_foley", h_url
+        elif t_url:
+            prov, url = "talker_t2av", t_url
+        elif h_url:
+            prov, url = "hunyuan_foley", h_url
+        else:
+            return cue
+        rk = self._shot_key(v, shot_id)
+        vid = self.media.get(rk, self.clip(rk))
+        if not vid.is_file():
+            return cue
+        clips = self.out / "clips"
+        stem_p = clips / f"{rk}.{cue.kind}.v2a.wav"
+        mark_p = clips / f"{rk}.{cue.kind}.v2a.json"
+        vid_sha = sha256_file(vid)
+        old = _read_json(mark_p)
+        if not (stem_p.is_file() and old.get("video_sha256") == vid_sha and old.get("sha256") == sha256_file(stem_p)):
+            from reelforge.audio.tts_adapters import HunyuanVideoFoleyAdapter, TalkerT2AVAdapter
+            adapter = HunyuanVideoFoleyAdapter(url) if prov == "hunyuan_foley" else TalkerT2AVAdapter(url)
+            try:
+                rec = adapter.synthesize_foley(vid, f"{self.shots[rk].picture}; {cue.kind}", cue.material or "ambience", stem_p)
+            except (BackendError, ValueError, OSError):
+                return cue
+            atomic_write_json(mark_p, rec | {"video_sha256": vid_sha})
+        return cue.model_copy(update={"source": SourceRef(path=stem_p, sha256=sha256_file(stem_p))})
 
     def sound(self) -> dict:
         if self.b.audio:
@@ -1794,7 +1731,8 @@ class Autopilot:
                         variant_cues.append(cue)
                     elif cue.shot_id in shot_starts:
                         cut_t = shot_starts[cue.shot_id] if (cue.align == "end_at_cut" and cue.at_s == 0.0) else (shot_starts[cue.shot_id] + cue.at_s)
-                        variant_cues.append(cue.model_copy(update={"at_s": cut_t}))
+                        resolved_cue = self._resolve_v2a_foley(cue, v, cue.shot_id)
+                        variant_cues.append(resolved_cue.model_copy(update={"at_s": cut_t}))
                 if variant_cues:
                     bed_foley = self.out / f"bed_foley_{v}.wav"
                     foley_meta = audio_master.mix_foley(mix, variant_cues, bed_foley, total_s=total_s, fps=self.b.fps, foley_out=self.out / f"foley_{v}.wav")
@@ -1915,10 +1853,20 @@ class Autopilot:
             except ValueError as e:
                 return {"film": "", "fails": [str(e)]}
             atomic_write_json(self.out / f"film_{v}.timeline.json", tl.model_dump(mode="json"))
-            with ThreadPoolExecutor(at_once) as both:
-                first, second = both.submit(vqa_gate.run_gate, film, limits, None, tl), both.submit(structure_gate.run_gate, film, policy, tl)
-                tech, kept = first.result(), second.result()
-            opening = hook_gate.run_gate(film, tl, self.words(v) if self.timing[v].voice else None)
+            words_p = self.words(v) if self.timing[v].voice else None
+            from reelforge.qa import stream_bus as _sb
+            _single_pass = getattr(_sb, "run_gates_single_pass", None)
+            if callable(_single_pass):
+                res = _single_pass(
+                    film, vqa_t=limits, struct_p=policy, timeline=tl, words=words_p,
+                    need_vqa=True, need_structure=True, need_hook=True, need_rhythm=False,
+                )
+                tech, kept, opening = res["vqa"], res["structure"], res["hook"]
+            else:
+                with ThreadPoolExecutor(at_once) as both:
+                    first, second = both.submit(vqa_gate.run_gate, film, limits, None, tl), both.submit(structure_gate.run_gate, film, policy, tl)
+                    tech, kept = first.result(), second.result()
+                opening = hook_gate.run_gate(film, tl, words_p)
             ls_report = None
             ls_shots = [t for t in self.timing[v].shots if self.shots[t.id].lipsync and self.shots[t.id].lipsync.enabled]
             if ls_shots:
@@ -2077,139 +2025,76 @@ class Autopilot:
             return add(names["clip"], path, "clip", "generated", rights=rights, provider=engine, parents=tuple(parents),
                        model=name, workflow_sha256=sha256_json(own.workflow(job)))
 
-        # Precompute verified Stage 3.5 enhance receipts once across all unique shots so --ab variants share identical asset hashes
         all_enh_pairs: list[tuple[str, Path, dict[str, Any]]] = []
         if self.b.enhance is not None:
             for eff_k in dict.fromkeys(self.twin.get(k, k) for k in self.shots):
                 enh_p = self.enhanced_media.get(eff_k) or (self.out / "clips" / f"{eff_k}.enhance.mp4")
-                rec = self.enhance_receipts.get(eff_k)
-                if rec is None and (enh_m := self.out / "clips" / f"{eff_k}.enhance.json").is_file():
-                    try:
-                        rec = json.loads(enh_m.read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        rec = None
-                if enh_p.is_file() and isinstance(rec, dict) and rec.get("sha256") == sha256_file(enh_p):
+                rec = self.enhance_receipts.get(eff_k) or _read_json(self.out / "clips" / f"{eff_k}.enhance.json")
+                if enh_p.is_file() and rec.get("sha256") == sha256_file(enh_p):
                     all_enh_pairs.append((eff_k, enh_p, rec))
 
         for v in self.variants:
             parents = list(dict.fromkeys(clip(self._shot_key(v, t.id)) for t in self.timing[v].shots))
-            # Include any brief-level character reference_image / style_anchor assets in the rights closure
+            if self.b.split_stream is not None and self.b.split_stream.source.is_file():
+                parents.append(add("split-stream", self.b.split_stream.source, "clip", "provided"))
             for ch in self.b.characters:
                 aids = ch.asset_ids()
-                if ch.reference_image:
-                    parents.append(add(aids["reference_image"], ch.reference_image.path, "keyframe", "provided"))
-                if ch.style_anchor:
-                    parents.append(add(aids["style_anchor"], ch.style_anchor.path, "keyframe", "provided"))
+                for field, key in ((ch.reference_image, "reference_image"), (ch.style_anchor, "style_anchor")):
+                    if field:
+                        parents.append(add(aids[key], field.path, "keyframe", "provided"))
             parents = list(dict.fromkeys(parents))
-            # Propagate shot-level lipsync inputs (separately as provided), model license & biometric consent into provenance closure
             for t in self.timing[v].shots:
                 rk = self._shot_key(v, t.id)
-                sh = self.shots[rk]
-                eff_matte_k = self.twin.get(rk, rk)
-                matte_p = self.out / "clips" / f"{eff_matte_k}.matte.mp4"
+                sh, eff_k = self.shots[rk], self.twin.get(rk, rk)
+                matte_p = self.out / "clips" / f"{eff_k}.matte.mp4"
                 if (sh.matte or sh.card_layer == "behind_subject") and matte_p.is_file():
                     matte_sha = sha256_file(matte_p)
-                    sidecar_p = matte_p.with_suffix(".matte.json")
-                    if not sidecar_p.is_file():
-                        sidecar_p = self.out / "clips" / f"{eff_matte_k}.matte.json"
+                    sc = _read_json(matte_p.with_suffix(".matte.json")) or _read_json(self.out / "clips" / f"{eff_k}.matte.json")
                     m_rights: dict[str, Any] = {"commercial_use": "unknown"}
-                    m_origin = "provided"
-                    m_provider = "provided"
-                    if sidecar_p.is_file():
-                        try:
-                            sc = json.loads(sidecar_p.read_text(encoding="utf-8"))
-                        except (OSError, ValueError):
-                            sc = {}
-                        if isinstance(sc, dict) and sc.get("sha256") == matte_sha and isinstance(sc.get("rights"), dict):
-                            sc_rights = sc["rights"]
-                            m_provider = str(sc.get("provider") or "matting")
-                            # Re-verify built-in license registry so L3 MatAnyone cannot be downgraded by forged sidecar
-                            reg_lic = model_license(m_provider)
-                            is_nc = sc_rights.get("commercial_use") == "forbidden" or reg_lic.commercial_use == "forbidden"
-                            eff_use = "forbidden" if is_nc else str(sc_rights.get("commercial_use") or reg_lic.commercial_use)
-                            m_rights = {
-                                "commercial_use": eff_use,
-                                "license_id": str(sc_rights.get("license_id") or reg_lic.license_id),
-                                "caveat": str(sc_rights.get("caveat") or reg_lic.note),
-                            }
-                            m_origin = "generated"
-                    parents.append(add(
-                        sh.asset_ids().get("matte", f"{sh.id}-matte"),
-                        matte_p,
-                        "clip",
-                        m_origin,
-                        sha256=matte_sha,
-                        rights=m_rights,
-                        provider=m_provider,
-                    ))
+                    m_origin = m_provider = "provided"
+                    if sc.get("sha256") == matte_sha and isinstance(sc.get("rights"), dict):
+                        sc_r = sc["rights"]
+                        m_provider = str(sc.get("provider") or "matting")
+                        reg_lic = model_license(m_provider)
+                        is_nc = sc_r.get("commercial_use") == "forbidden" or reg_lic.commercial_use == "forbidden"
+                        m_rights = {
+                            "commercial_use": "forbidden" if is_nc else str(sc_r.get("commercial_use") or reg_lic.commercial_use),
+                            "license_id": str(sc_r.get("license_id") or reg_lic.license_id),
+                            "caveat": str(sc_r.get("caveat") or reg_lic.note),
+                        }
+                        m_origin = "generated"
+                    parents.append(add(sh.asset_ids().get("matte", f"{sh.id}-matte"), matte_p, "clip", m_origin, sha256=matte_sha, rights=m_rights, provider=m_provider))
                 if sh.lipsync and sh.lipsync.enabled:
-                    if sh.lipsync.detector == "insightface" or sh.lipsync.provider == "liveportrait":
-                        lic = liveportrait_license(sh.lipsync.detector)
-                    else:
-                        lic = model_license(sh.lipsync.provider)
-                    ls_parents: list[str] = []
+                    use_lp = sh.lipsync.detector == "insightface" or sh.lipsync.provider == "liveportrait"
+                    lic = liveportrait_license(sh.lipsync.detector) if use_lp else model_license(sh.lipsync.provider)
                     aids = sh.asset_ids()
-                    if sh.lipsync.face_ref is not None:
-                        ls_parents.append(add(aids["lipsync_face"], sh.lipsync.face_ref.path, "keyframe", "provided"))
-                    if sh.lipsync.audio_source is not None:
-                        ls_parents.append(add(aids["lipsync_audio"], sh.lipsync.audio_source.path, "audio", "provided"))
+                    ls_parents = [
+                        *([] if sh.lipsync.face_ref is None else [add(aids["lipsync_face"], sh.lipsync.face_ref.path, "keyframe", "provided")]),
+                        *([] if sh.lipsync.audio_source is None else [add(aids["lipsync_audio"], sh.lipsync.audio_source.path, "audio", "provided")]),
+                    ]
                     parents.extend(ls_parents)
-                    ls_clip_p = self.lipsync_media.get(self.twin.get(rk, rk), self.clip(rk))
                     parents.append(add(
-                        aids["lipsync"],
-                        ls_clip_p,
-                        "clip",
-                        "generated",
-                        rights={"commercial_use": lic.commercial_use, "license_id": lic.license_id},
-                        provider=sh.lipsync.provider,
-                        parents=tuple(ls_parents),
-                        caveat="likeness_and_voice_consent_recorded" if sh.lipsync.consent_recorded else "",
+                        aids["lipsync"], self.lipsync_media.get(eff_k, self.clip(rk)), "clip", "generated",
+                        rights={"commercial_use": lic.commercial_use, "license_id": lic.license_id}, provider=sh.lipsync.provider,
+                        parents=tuple(ls_parents), caveat="likeness_and_voice_consent_recorded" if sh.lipsync.consent_recorded else "",
                         consent_recorded=sh.lipsync.consent_recorded,
                     ))
             if self.b.enhance is not None and all_enh_pairs:
-                # Emit enhance provenance strictly from real executed/verified Stage 3.5 receipts & real file SHA-256
-                enh_shot_ids: list[str] = []
-                enh_file_hashes: list[dict[str, str]] = []
-                for eff_k, enh_p, _ in all_enh_pairs:
-                    fsha = sha256_file(enh_p)
-                    enh_file_hashes.append({"shot": eff_k, "sha256": fsha})
-                    enh_shot_ids.append(add(
-                        f"{eff_k}-enhance",
-                        enh_p,
-                        "clip",
-                        "generated",
-                        sha256=fsha,
-                        rights={"commercial_use": "allowed"},
-                        provider="reelforge",
-                    ))
+                enh_file_hashes = [{"shot": eff_k, "sha256": sha256_file(ep)} for eff_k, ep, _ in all_enh_pairs]
+                enh_shot_ids = tuple(
+                    add(f"{eff_k}-enhance", ep, "clip", "generated", sha256=fh["sha256"], rights={"commercial_use": "allowed"}, provider="reelforge")
+                    for (eff_k, ep, _), fh in zip(all_enh_pairs, enh_file_hashes)
+                )
                 agg_path = all_enh_pairs[0][1] if len(all_enh_pairs) == 1 else None
-                agg_sha = sha256_file(all_enh_pairs[0][1]) if len(all_enh_pairs) == 1 else sha256_json(enh_file_hashes)
-                if self.b.enhance.upscale_provider != "none":
-                    up_prov = self.b.enhance.upscale_provider
-                    up_lic = model_license(up_prov)
-                    parents.append(add(
-                        "enhance-upscale",
-                        agg_path,
-                        "clip",
-                        "generated",
-                        sha256=agg_sha,
-                        rights={"commercial_use": up_lic.commercial_use, "license_id": up_lic.license_id, "caveat": up_lic.note},
-                        provider=up_prov,
-                        parents=tuple(enh_shot_ids),
-                    ))
-                if self.b.enhance.vfi_provider != "none":
-                    vfi_prov = self.b.enhance.vfi_provider
-                    vfi_lic = model_license(vfi_prov)
-                    parents.append(add(
-                        "enhance-vfi",
-                        agg_path,
-                        "clip",
-                        "generated",
-                        sha256=agg_sha,
-                        rights={"commercial_use": vfi_lic.commercial_use, "license_id": vfi_lic.license_id, "caveat": vfi_lic.note},
-                        provider=vfi_prov,
-                        parents=tuple(enh_shot_ids),
-                    ))
+                agg_sha = enh_file_hashes[0]["sha256"] if len(all_enh_pairs) == 1 else sha256_json(enh_file_hashes)
+                for aid, prov_name in (("enhance-upscale", self.b.enhance.upscale_provider), ("enhance-vfi", self.b.enhance.vfi_provider)):
+                    if prov_name != "none":
+                        elic = model_license(prov_name)
+                        parents.append(add(
+                            aid, agg_path, "clip", "generated", sha256=agg_sha,
+                            rights={"commercial_use": elic.commercial_use, "license_id": elic.license_id, "caveat": elic.note},
+                            provider=prov_name, parents=enh_shot_ids,
+                        ))
             music_covered_bed = False
             if self.b.music is not None and self.b.music.source is not None:
                 m_aid = self.b.music.source.asset_id or "music"

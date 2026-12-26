@@ -164,7 +164,7 @@ def test_cli_styles_and_caption_presets(capsys):
     assert "styles" in cli.TOOLS
     assert cli.main(["styles", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    assert len(data["styles"]) == 12 and len(data["aliases"]) == 4
+    assert len(data["styles"]) == 17 and len(data["aliases"]) == 4
 
     # Verify --caption-style help lists every expanded preset
     with pytest.raises(SystemExit) as exc:
@@ -178,7 +178,7 @@ def test_cli_styles_and_caption_presets(capsys):
 def test_studio_sdk_styles_ideate_and_make_style(tmp_path):
     s = Studio(tmp_path, hw={"effective_local_tier": "cpu_only"})
     all_styles = s.styles()
-    assert len(all_styles) == 12
+    assert len(all_styles) == 17
 
     # Default style="explainer_edu" works cleanly and stays HOLD
     res_def = s.ideate("How lenses focus light")

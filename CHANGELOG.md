@@ -2,6 +2,13 @@
 
 ## 繁體中文
 
+### v6.0.0
+
+- **實證純 CPU 位元精確加速**：修復 `autopilot.py:named()` 百萬字串 Tuple 展開熱點使 `Brief.model_validate` 提速 **2,226x**（`1,017.0 ms -> 0.457 ms`）；`tools/privacy_scan.py` 二進位預篩＋多行程提速 **6.84x**；`canvas2d` ROI RGBA 文字貼圖＋拍點快取提速 **3.07x–4.33x**；`qa/stream_bus.run_gates_single_pass()` 單次解碼驅動多閘門提速 **2.53x**；`procedural` 保序 8 執行緒並行提速 **2.21x**；`audio_master` 單行程 `asplit=2` 提速 **1.56x**；`master_assembler` 父 `Card` 有限 RAM 單 Pass 前瞻環＋`.cube` 快取提速 **1.52x**（與 2-Pass MP4 SHA-256 及 `render_regression` 100% 位元一致）。
+- **2026 前沿開源全風格能力與規劃器統一**：`comfy_remote.py` 新增 `wan22_ti2v_5b`（16GB Colab T4）、`ltx_2`（原生音畫＋`RetakeParams` 時空遮罩）、`vace`、`framepack` 工作流與 `cinema.py` 運鏡轉譯；`manim_fx` 新增純 CPU `graph` 與 `code_walkthrough`；`styles.py` 擴充至 **17 套 StylePack**（新增 `claymation_stopmo`、`faceless_split`、`saas_demo`、`kinetic_lyric`、`donghua_3d`）；抽共用 `planner/_common.py` 全面接線 `speed_ramp`/`split_stream`/`behind_subject`/`BrandOverlay` 與 0-3s 微切；升級 `hooks.py`、Hormozi `max_words_per_cue`＋`Word.emphasis` 彈跳、`Segment.voice_instruction`、CosyVoice 3 HTTP、遠端 OpenAI ASR 與 Stage 5 V2A 接線。
+- **56 組縮減屬性測試、22 項新正式反例修復與安全瘦身**：挖掘 v1.0 至 v5.0 全部歷史缺陷將 `tests/test_bug_properties.py` 擴充至 **56 組** `forall()` 縮減屬性家族；修復 `V6-CE-01..22` 涵蓋 MCP 沙盒、模型鍵正規化、Colab/匯出防穿越、本機 GPU 鎖、O(1)-RAM `SpeedRamp`、`SplitStream` cover-fit、`ScreenComposer`、`smart_edit`、Studio 相對路徑、`lip_sync_gate`、`ThreeJs`/`Remotion` 與 `ablation_harness`；整併重複樣板（`canvas2d` `-402 LOC`、雲端帳本與 URL `-324 LOC`、`planner/_common.py`、`_http_media.py`）。
+- **非結構化文本機械化（MR-1..MR-6）與 3x3 盲測消融精簡**：新增 `reelforge schema licenses` 與 `lint_docs_and_skills()`/`lint_plugin_templates()`/`lint_rule_presets()` CI 硬檢；經 9 組獨立試次＋Carbon High 獨立盲評實證 `C_minimal_root`（266 B，20.9/30）勝過 `B_pruned_judgment`（3,116 B，7.0/30）與 `A_full_current`（48,646 B，7.7/30），依預註冊規則將 3 份 `SKILL.md` 精簡至 **1,761 B** CLI 優先最小指引（較 v4.0 縮減 73.8%），詳見 `docs/PROSE_AUDIT_AND_ABLATION.md`。
+
 ### v5.0.0
 
 - **2026 前沿開源商用閉環**：新增 L1 商用安全 `Qwen3TTSAdapter`（`voice_design` L1 免真人聲紋、`clone` 強制 `consent_recorded=True`）與 `TalkerT2AVAdapter`（Apache-2.0 商用 V2A），硬鎖 `omni2sound` L3 禁商用與 `ltx_2`/`moss_tts_builtin` L2；新增 `RetakeSpec`、`keep_native_audio=True` 原生音軌混入成片、VACE／FramePack／Wan-Animate-S2V ComfyUI 範本與 `comfy_custom` 嚴格授權繼承＋生物特徵同意檢查；新增 `reelforge novel2series` 多集 `SeriesBible` 編譯器、幀數守恆 `Cut.speed_ramp`（同步遮罩）與 O(1)-RAM `Timeline.split_stream`。

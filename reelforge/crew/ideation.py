@@ -14,40 +14,51 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
 
 from reelforge.audio.sfx_synth import KIND_MATERIAL
-from reelforge.audio.tts import PROVIDERS
 from reelforge.audio.words import speech_seconds
-from reelforge.backends.threejs_fx import rgb
-from reelforge.cinema import (
-    CameraAngle,
-    CameraGrammar,
-    CameraTrajectory,
-    ShotSize,
-    camera_to_canvas2d,
-)
-from reelforge.media import atomic_write_json, luminance
+from reelforge.media import atomic_write_json
 from reelforge.pipeline.autopilot import Brief, BriefShot
-from reelforge.planner.taste import (
-    VALID_SHOT_SIZES,
-    VALID_TRAJECTORIES,
-    TasteProfile,
-    load_taste,
-    strip_banned_phrases,
+from reelforge.planner._common import (
+    ASPECT_PLATFORMS,
+    ASPECT_SIZES,
+    HOOK_ARCHETYPES,
+    AspectName,
+    HookArchetype,
+    apply_style_and_v6_brief,
+    apply_v6_shot_fx,
+    beat_voice_instruction,
+    build_captions_dict,
+    build_hook_foley_base,
+    build_viral_hooks,
+    slugify,
 )
-from reelforge.post.master_assembler import PRESETS as CAPTION_PRESETS
+from reelforge.planner._common import (
+    camera_for_beat as _camera_for_beat,
+)
+from reelforge.planner._common import (
+    canvas2d_params_for_beat as _canvas2d_params_for_beat,
+)
+from reelforge.planner._common import (
+    ensure_rhythm_cv as _ensure_rhythm_cv,
+)
+from reelforge.planner._common import (
+    is_cjk as _is_cjk,
+)
+from reelforge.planner._common import (
+    resolve_voice_provider as _resolve_voice_provider,
+)
+from reelforge.planner.taste import TasteProfile, load_taste, strip_banned_phrases
 from reelforge.qa.declarative_eval import load_suite
 from reelforge.qa.enforced_rules import lint_brief, lint_prompt
 from reelforge.qa.structure_gate import FORECAST, hook_matrix
 from reelforge.qa.visual_rhythm_gate import PRESETS, check_brief
-from reelforge.styles import StylePack, get_style, safe_area_for_aspect
+from reelforge.styles import StylePack, get_style
 
 FormatName = Literal["short", "long"]
-AspectName = Literal["9:16", "16:9", "1:1"]
 TrackName = Literal[
     "short_drama",
     "product_craft",
@@ -56,25 +67,6 @@ TrackName = Literal[
     "unboxing_review",
     "long_doc",
 ]
-HookArchetype = Literal["contrarian", "loss_aversion", "result_first", "data_shock", "open_loop"]
-HOOK_ARCHETYPES: tuple[HookArchetype, ...] = (
-    "contrarian",
-    "loss_aversion",
-    "result_first",
-    "data_shock",
-    "open_loop",
-)
-
-ASPECT_SIZES: dict[AspectName, tuple[int, int]] = {
-    "9:16": (1080, 1920),
-    "16:9": (1920, 1080),
-    "1:1": (1080, 1080),
-}
-ASPECT_PLATFORMS: dict[AspectName, tuple[str, ...]] = {
-    "9:16": ("all",),
-    "16:9": ("youtube_longform", "x_video", "bilibili"),
-    "1:1": ("x_video", "bilibili", "xiaohongshu_douyin"),
-}
 
 _TRACK_DEFAULT_HOOK: dict[TrackName, HookArchetype] = {
     "short_drama": "open_loop",
@@ -84,24 +76,6 @@ _TRACK_DEFAULT_HOOK: dict[TrackName, HookArchetype] = {
     "unboxing_review": "loss_aversion",
     "long_doc": "data_shock",
 }
-_VOICE_PROVIDER_ALIASES: dict[str, str] = {
-    "breezy": "breezyvoice",
-    "kokoro-fastapi": "kokoro_fastapi",
-    "f5": "f5_tts",
-}
-_STICK_POSES = ("point_board", "talk", "think", "wave", "walk", "jump")
-_MG_VARIANTS = ("title_split", "default", "gauge", "checklist", "packshot")
-_ANIMATIC_MOVES = ("dolly_in", "pan_right", "tilt_up", "crane")
-_KB_MOTIONS = ("push_in", "pan_lr", "pull_out", "parallax_depth", "specular_sweep")
-
-_CAMERA_BY_IDX: tuple[tuple[ShotSize, CameraAngle, CameraTrajectory, int], ...] = (
-    ("CU", "eye_level", "dolly_in", 50),
-    ("MS", "eye_level", "truck_right", 35),
-    ("ECU", "low_angle", "dolly_in", 85),
-    ("MCU", "eye_level", "rack_focus", 50),
-    ("WS", "high_angle", "orbit", 28),
-    ("MCU", "eye_level", "dolly_out", 35),
-)
 
 # Differentiated beat copy templates: (zh_pic, zh_cause, zh_card, en_pic, en_cause, en_card)
 _BEAT_COPY: dict[str, tuple[str, str, str, str, str, str]] = {
@@ -437,98 +411,6 @@ TRACK_SPECS: dict[TrackName, dict[str, Any]] = {
 }
 
 
-def build_viral_hooks(topic: str, *, taste: TasteProfile | None = None) -> dict[HookArchetype, tuple[str, str]]:
-    """Build concrete, zero-cliche A/B hooks across all 5 psychological archetypes in CJK or English."""
-    cjk = _is_cjk(topic)
-    short = topic.strip()[:14] if cjk else " ".join(topic.strip().split()[:5])
-    if cjk:
-        raw: dict[HookArchetype, tuple[str, str]] = {
-            "contrarian": (f"多數看法都反了：{short}", f"先拆解對{short}的常見誤解"),
-            "loss_aversion": (f"少看這一步，{short}效果直接打折", f"略過這細節，{short}立刻失真"),
-            "result_first": (f"先看成品：{short}的實測變化", f"結果在前：{short}如何成型"),
-            "data_shock": (f"一組實測落差看懂{short}", f"關鍵對照數據揭開{short}"),
-            "open_loop": (f"為何{short}不照直覺運轉？", f"盯緊這處：{short}的轉折點"),
-        }
-    else:
-        raw = {
-            "contrarian": (
-                f"The usual instinct on {short} is backward",
-                f"Why common habits miss {short}",
-            ),
-            "loss_aversion": (
-                f"Skip this step and {short} breaks down",
-                f"One missed detail costs {short}",
-            ),
-            "result_first": (
-                f"Result first: {short} in clear motion",
-                f"Start at the final payoff of {short}",
-            ),
-            "data_shock": (
-                f"One measured gap explains {short}",
-                f"Compare the numbers behind {short}",
-            ),
-            "open_loop": (
-                f"Why {short} moves against intuition",
-                f"Watch this single joint inside {short}",
-            ),
-        }
-    if taste is None or not taste.banned_phrases:
-        return raw
-    cleaned: dict[HookArchetype, tuple[str, str]] = {}
-    for arch, (a, b) in raw.items():
-        ca = strip_banned_phrases(a, taste) or a
-        cb = strip_banned_phrases(b, taste) or b
-        if ca == cb:
-            cb = f"再看細節：{short}" if cjk else f"Look closer: {short}"
-        cleaned[arch] = (ca, cb)
-    return cleaned
-
-
-def _camera_for_beat(idx: int, *, is_rehook: bool, taste: TasteProfile | None) -> CameraGrammar:
-    if is_rehook:
-        return CameraGrammar(shot_size="ECU", angle="low_angle", trajectory="dolly_in", focal_mm=85)
-    size, angle, traj, focal = _CAMERA_BY_IDX[idx % len(_CAMERA_BY_IDX)]
-    if taste is not None and idx % 2 == 0:
-        if taste.preferred_shot_size in VALID_SHOT_SIZES:
-            size = taste.preferred_shot_size  # type: ignore[assignment]
-        if taste.preferred_trajectory in VALID_TRAJECTORIES:
-            traj = taste.preferred_trajectory  # type: ignore[assignment]
-    return CameraGrammar(shot_size=size, angle=angle, trajectory=traj, focal_mm=focal)
-
-
-def _canvas2d_params_for_beat(
-    pack: StylePack,
-    idx: int,
-    card_text: str,
-    cam: CameraGrammar,
-    visual_text: str = "",
-) -> dict[str, Any]:
-    """Build valid Canvas2DSpec params varied cleanly per beat so shots stay visually distinct."""
-    params = dict(pack.canvas2d_params)
-    mode = pack.canvas2d_mode
-    if mode == "stick_figure":
-        params["pose"] = _STICK_POSES[idx % len(_STICK_POSES)]
-    elif mode == "flat_infographic":
-        var = params.get("variant", "default")
-        if var == "storyboard_animatic":
-            params["camera_move"] = _ANIMATIC_MOVES[idx % len(_ANIMATIC_MOVES)]
-            params["title"] = card_text[:60]
-        elif var in ("vox_documentary", "noir_mystery", "podcast_split", "kinetic_editorial"):
-            params["title"] = card_text[:60]
-            if visual_text:
-                params["highlight_text"] = visual_text[:100]
-        else:
-            params["variant"] = _MG_VARIANTS[idx % len(_MG_VARIANTS)]
-            params["title"] = card_text[:60]
-    elif mode == "ken_burns_25d" and idx > 0:
-        if params.get("motion") not in ("specular_sweep", "parallax_depth"):
-            params["motion"] = _KB_MOTIONS[idx % len(_KB_MOTIONS)]
-    elif mode == "manga_motion":
-        params["speech_text"] = card_text[:40]
-        params["speedlines"] = "radial" if idx % 2 == 0 else "diagonal"
-    return camera_to_canvas2d(cam, params)
-
-
 def _director_plan(
     topic: str,
     track: TrackName,
@@ -599,13 +481,6 @@ def _director_plan(
         "beats": expanded,
         "chapters": chapters,
     }
-
-
-_CJK_RX = re.compile(r"[\u4e00-\u9fff]")
-
-
-def _is_cjk(text: str) -> bool:
-    return bool(_CJK_RX.search(text))
 
 
 def _hook_strategist(
@@ -752,50 +627,6 @@ def _screenwriter(
     return {"role": "Screenwriter", "llm_route": llm_route or "offline_rules", "lines": lines}
 
 
-def _resolve_voice_provider(raw: str) -> str:
-    key = raw.strip().lower()
-    if not key:
-        return ""
-    resolved = _VOICE_PROVIDER_ALIASES.get(key, key)
-    allowed = ("auto", "prerecorded", *PROVIDERS)
-    if resolved not in allowed:
-        raise ValueError(f"unknown voice_provider {raw!r}; choose {', '.join(allowed)}")
-    return resolved
-
-
-def _polarity_compatible(base_color: str, candidate: str) -> bool:
-    return (float(luminance(rgb(base_color))) <= 0.18) == (float(luminance(rgb(candidate))) <= 0.18)
-
-
-def _ensure_rhythm_cv(frames: list[int], fps: int, *, min_cv: float = 0.19) -> list[int]:
-    """Deterministically widen alternating non-hook beats (never shrinking below voice floors) so CV >= min_cv."""
-    n = len(frames)
-    if n < 3:
-        return frames
-    out = list(frames)
-
-    def _cv(vals: list[int]) -> float:
-        mean = sum(vals) / len(vals)
-        if mean <= 0:
-            return 0.0
-        var = sum((v - mean) ** 2 for v in vals) / len(vals)
-        return (var ** 0.5) / mean
-
-    if _cv(out) >= 0.18:
-        return out
-    peak_indices = [i for i in range(1, n) if i % 2 == 0]
-    if not peak_indices:
-        peak_indices = [n - 1]
-    max_f = max(fps, round(58.0 * fps))
-    step = max(max(1, fps // 2), round((sum(out) / n) * 0.14))
-    for _ in range(16):
-        if _cv(out) >= min_cv:
-            break
-        for pi in peak_indices:
-            out[pi] = min(max_f, out[pi] + step)
-    return out
-
-
 def _shot_producer(
     director: dict[str, Any],
     hooks: dict[str, Any],
@@ -804,6 +635,11 @@ def _shot_producer(
     style_pack: StylePack | None = None,
     voice_provider: str = "",
     taste: TasteProfile | None = None,
+    split_source: Path | str | None = None,
+    brand_text: str = "",
+    enable_speed_ramp: bool = False,
+    behind_subject: bool = False,
+    max_words_per_cue: int | None = None,
 ) -> dict[str, Any]:
     beats = director["beats"]
     lines = script["lines"]
@@ -850,7 +686,7 @@ def _shot_producer(
                 "cadence": style_pack.cadence,
                 "card": card_text,
                 "card_position": card_pos,
-                "params": _canvas2d_params_for_beat(style_pack, idx, card_text, cam, line["picture"]),
+                "params": _canvas2d_params_for_beat(style_pack, idx, card_text, cam, visual_text=line["picture"]),
             }
         else:
             shot = {
@@ -868,31 +704,16 @@ def _shot_producer(
             shot["characters"] = list(beat["characters"])
         if use_trans:
             shot["transition"] = {"kind": trans, "frames": min(6, max(2, beat["frames"] // 4))}
-        return shot
+        return apply_v6_shot_fx(
+            shot, idx=idx, is_rehook=is_rehook, pack=style_pack,
+            enable_speed_ramp=enable_speed_ramp, behind_subject=behind_subject, card_pos=card_pos,
+        )
 
     hook_a = make_brief_shot(0, beats[0], lines[0], hooks["ab_cards"][0])
     hook_b = make_brief_shot(0, beats[0], lines[0], hooks["ab_cards"][1])
     body = [make_brief_shot(i, b, ln, ln["card"]) for i, (b, ln) in enumerate(zip(beats[1:], lines[1:]), 1)]
 
-    # Build Foley cues (P0-D2 fix): opening hook_grab at at_s=0.0 + all risers strictly align="end_at_cut"
-    foley_list: list[dict[str, Any]] = [
-        {
-            "kind": "hook_grab",
-            "material": KIND_MATERIAL["hook_grab"],
-            "at_s": 0.0,
-            "seconds": 0.25,
-            "shot_id": "hook-a",
-            "align": "start",
-        },
-        {
-            "kind": "hook_grab",
-            "material": KIND_MATERIAL["hook_grab"],
-            "at_s": 0.0,
-            "seconds": 0.25,
-            "shot_id": "hook-b",
-            "align": "start",
-        },
-    ]
+    foley_list: list[dict[str, Any]] = build_hook_foley_base()
     if style_pack is not None:
         sfx_kind = style_pack.default_sfx
         is_riser_style = sfx_kind in ("cinematic_riser", "riser_hit")
@@ -942,7 +763,7 @@ def _shot_producer(
                     "align": "end_at_cut",
                 })
 
-    slug = "".join(c if (c.isascii() and c.isalnum()) else "-" for c in director["topic"].lower()).strip("-")[:24] or "studio"
+    slug = slugify(director["topic"], prefix="studio", max_len=24)
     seed_key = f"{director['topic']}:{director['track']}:{director['format']}:{style_pack.id if style_pack else ''}:{director['aspect']}"
     h8 = hashlib.sha256(seed_key.encode()).hexdigest()[:6]
     brief_dict: dict[str, Any] = {
@@ -964,60 +785,35 @@ def _shot_producer(
         "foley": foley_list,
         "assets": [],
     }
-    if style_pack is not None:
-        brief_dict["style"] = style_pack.id
-        brief_dict["safe_area"] = safe_area_for_aspect(director["width"], director["height"]).model_dump()
-        look_dict: dict[str, Any] = {}
-        if style_pack.lut is not None:
-            look_dict["lut"] = style_pack.lut
-        if style_pack.grain > 0.0:
-            look_dict["grain"] = style_pack.grain
-        if style_pack.letterbox != "none":
-            look_dict["letterbox"] = style_pack.letterbox
-        if look_dict:
-            brief_dict["look"] = look_dict
-    else:
-        brief_dict["look"] = {"lut": director["lut"], "grain": 0.6}
+    apply_style_and_v6_brief(
+        brief_dict, style_pack, width=director["width"], height=director["height"],
+        default_lut=director["lut"], aspect=director["aspect"],
+        split_source=split_source, brand_text=brand_text,
+    )
     if chars:
         brief_dict["characters"] = chars
     if director["chapters"]:
         brief_dict["chapters"] = director["chapters"]
 
     if eff_voice:
+        cjk_vo = _is_cjk(director["topic"])
         vo_segments: list[dict[str, Any]] = []
         voice_id = taste.voice_id if (taste and taste.voice_id and eff_voice != "prerecorded") else ""
         for idx, ln in enumerate(lines):
+            instr = beat_voice_instruction(idx, len(lines), is_rehook=(rehook_idx == idx), cjk=cjk_vo)
             targets = (("hook-a", hooks["ab_cards"][0]), ("hook-b", hooks["ab_cards"][1])) if idx == 0 else ((f"shot-{idx + 1:02d}", ln["voiceover"]),)
             for sid, text in targets:
                 seg_id = f"vo-{sid}" if idx == 0 else f"vo-{idx + 1:02d}"
-                seg: dict[str, Any] = {
-                    "id": seg_id,
-                    "text": text,
-                    "shot_id": sid,
-                    "provider": eff_voice,
-                }
+                seg: dict[str, Any] = {"id": seg_id, "text": text, "shot_id": sid, "provider": eff_voice, "voice_instruction": instr}
                 if voice_id:
                     seg["voice"] = voice_id
                 if idx >= 1:
                     seg["pre_lap_s"] = 0.2
                 vo_segments.append(seg)
-        cap_preset_name = (
-            style_pack.caption_preset
-            if (style_pack and style_pack.caption_preset in CAPTION_PRESETS)
-            else "bold_pop"
-        )
-        base_color = CAPTION_PRESETS[cap_preset_name].get("color", "#FFFFFF")
-        cap_dict: dict[str, Any] = {"preset": cap_preset_name}
-        if taste is not None:
-            if taste.keywords:
-                cap_dict["keywords"] = list(taste.keywords)
-            if taste.keyword_color and _polarity_compatible(base_color, taste.keyword_color):
-                cap_dict["keyword_color"] = taste.keyword_color
-            if taste.speaker_colors:
-                compat_sc = {k: v for k, v in taste.speaker_colors.items() if _polarity_compatible(base_color, v)}
-                if compat_sc:
-                    cap_dict["speaker_colors"] = compat_sc
-        brief_dict["voiceover"] = {"segments": vo_segments, "captions": cap_dict}
+        brief_dict["voiceover"] = {
+            "segments": vo_segments,
+            "captions": build_captions_dict(style_pack, taste=taste, max_words_per_cue=max_words_per_cue),
+        }
 
     validated = Brief.model_validate(brief_dict)
     prefix = f"{style_pack.prompt_style_prefix}. " if style_pack else ""
@@ -1054,6 +850,11 @@ def ideate(
     hook_archetype: HookArchetype | None = None,
     voice_provider: str = "",
     taste: TasteProfile | None = None,
+    split_source: Path | str | None = None,
+    brand_text: str = "",
+    enable_speed_ramp: bool = False,
+    behind_subject: bool = False,
+    max_words_per_cue: int | None = None,
 ) -> dict[str, Any]:
     """Run the 4-role creative ideation pipeline and return brief, hook_axes, and storyboard_pack."""
     if not topic.strip():
@@ -1076,7 +877,11 @@ def ideate(
     director = _director_plan(topic, track, fmt, dur, fps, style_pack=style_pack, aspect=eff_aspect)
     hooks = _hook_strategist(topic, track, director["suite"], hook_archetype=hook_archetype, taste=taste)
     script = _screenwriter(topic, director, hooks, use_llm=use_llm, taste=taste)
-    producer = _shot_producer(director, hooks, script, style_pack=style_pack, voice_provider=voice_provider, taste=taste)
+    producer = _shot_producer(
+        director, hooks, script, style_pack=style_pack, voice_provider=voice_provider, taste=taste,
+        split_source=split_source, brand_text=brand_text, enable_speed_ramp=enable_speed_ramp,
+        behind_subject=behind_subject, max_words_per_cue=max_words_per_cue,
+    )
     return {
         "topic": topic.strip(),
         "track": track,

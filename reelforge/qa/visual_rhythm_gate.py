@@ -207,10 +207,17 @@ def _detect_letterbox_crop(block_bgr: np.ndarray) -> tuple[int, int] | None:
     return bar + pad, h - bar - pad
 
 
-def check_video(video_path: Path, *, timeline_path: Path | None = None, preset: PresetName = "viral_short", policy: RhythmPolicy | None = None) -> dict[str, Any]:
+def check_video(
+    video_path: Path,
+    *,
+    timeline_path: Path | None = None,
+    preset: PresetName = "viral_short",
+    policy: RhythmPolicy | None = None,
+    _bus: dict | None = None,
+) -> dict[str, Any]:
     """Post-render visual anti-repetition & scroll-stop opening motion audit on a real MP4 (bounded-RAM streaming)."""
     pol = policy or PRESETS[preset]
-    info = probe(video_path)
+    info = _bus["info"] if (_bus and "info" in _bus) else probe(video_path)
     num, den = map(int, info["fps"].split("/"))
     fps = num / den
     size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
@@ -218,7 +225,12 @@ def check_video(video_path: Path, *, timeline_path: Path | None = None, preset: 
     hook_diffs: list[float] = []
     prev_hook: np.ndarray | None = None
 
-    if timeline_path:
+    if _bus is not None and "rhythm_spans" in _bus and "rhythm_hists" in _bus:
+        spans = _bus["rhythm_spans"]
+        shot_hists = _bus["rhythm_hists"]
+        hook_diffs = list(_bus.get("rhythm_hook_diffs", ()))
+        total_frames = int(_bus["total_frames"])
+    elif timeline_path:
         from reelforge.post.master_assembler import Timeline
         tl = Timeline.model_validate_json(Path(timeline_path).read_bytes())
         crop_y = active_crop_bounds(size[0], size[1], tl)

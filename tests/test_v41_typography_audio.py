@@ -54,7 +54,7 @@ def _write_words(path: Path, words: list[Word]) -> Path:
 # ---------- 1. Schema, Quiet.NEW v1.3 compatibility & presets ----------
 def test_schema_quiet_v13_compat_and_normalization():
     # Hard architectural locks
-    assert reelforge.__version__ == "5.0.0"
+    assert reelforge.__version__ == "6.0.0"
     assert Versioned.SUPPORTED == 1
 
     # Word inherits Quiet with zero default_factory and omits defaults

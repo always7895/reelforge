@@ -1,17 +1,11 @@
 """Declarative multimodal service registry (~/.reelforge/providers.yaml) with five hard security locks.
 
 Security & Isolation Contract:
-  1. Only loads from `REELFORGE_PROVIDERS_FILE` or `<state_dir>/providers.yaml` (never CWD, brief.json, or MCP root).
-  2. Rejects any inline plaintext secret keys (`api_key`, `token`, `secret`, `password`, `cookie`, `authorization`, ...)
-     and rejects secret-like literal prefixes (`sk-`, `Bearer `, `fal_`, `ghp_`, `AIza`, `r8_`, `ak-`, `as-`),
-     arbitrary custom `headers`, and URLs containing `username`, `password`, or `query` parameters.
-  3. `api_key_env` must match the strict allowlist prefix (`REELFORGE_*`, `FAL_KEY`, `PEXELS_API_KEY`, `PIXABAY_API_KEY`).
-     Authorization headers are never sent over plain HTTP.
-  4. Every URL must pass `net_guard` (HTTPS or loopback only).
-  5. Under `--no-local-gpu` / `REELFORGE_DISABLE_LOCAL_GPU=1`:
-     - All image/video local GPU engines are strictly blocked with zero `accelerator: cpu` exemption.
-     - Only `tts`, `asr`, or `llm` local services may declare `accelerator: cpu`, and pre-flight health checks
-       reject any loopback service reporting `cuda`/`rocm` or `vram_total > 0`.
+  1. Loads only from `REELFORGE_PROVIDERS_FILE` or `<state_dir>/providers.yaml` (never CWD, brief.json, or MCP root).
+  2. Rejects inline plaintext secrets, secret-like prefixes, custom `headers`, and URLs with userinfo or query strings.
+  3. `api_key_env` must match `API_KEY_ENV_RX`; Authorization headers are never sent over plain HTTP.
+  4. Every URL passes `validate_safe_url` (`net_guard` SSRF/IP checks, HTTPS or loopback only).
+  5. Under `--no-local-gpu`, only `tts`/`asr`/`llm` loopback services may declare `accelerator: cpu` (with health check).
 """
 from __future__ import annotations
 
@@ -36,11 +30,12 @@ from reelforge.net_guard import SSRFError, is_local, is_local_host, safe_opener,
 ProviderCategory = Literal["video", "image", "music", "foley", "tts", "asr", "llm", "lipsync", "matting", "enhance"]
 AcceleratorKind = Literal["auto", "cpu", "local_gpu", "cloud"]
 CommercialClass = Literal["allowed", "unknown", "forbidden"]
+PlatformCategory = Literal["video", "image", "music", "voice", "lipsync", "compute", "llm", "stock"]
+IntegrationMode = Literal["official_api", "openai_compatible", "comfy_worker", "batch_notebook", "staged_ingest"]
 
 FORBIDDEN_KEY_NAMES: frozenset[str] = frozenset({
-    "api_key", "apikey", "token", "access_token", "refresh_token", "bearer",
-    "secret", "client_secret", "password", "passwd", "cookie", "cookies",
-    "authorization", "auth", "headers", "private_key",
+    "api_key", "apikey", "token", "access_token", "refresh_token", "bearer", "secret", "client_secret",
+    "password", "passwd", "cookie", "cookies", "authorization", "auth", "headers", "private_key",
 })
 SECRET_VALUE_RX = re.compile(
     r"(?<![A-Za-z0-9])(?:"
@@ -62,15 +57,14 @@ API_KEY_ENV_RX = re.compile(
     r"PEXELS_API_KEY|PIXABAY_API_KEY|FREESOUND_API_KEY)$"
 )
 CPU_EXEMPT_CATEGORIES: frozenset[str] = frozenset({"tts", "asr", "llm"})
-IntegrationMode = Literal["official_api", "openai_compatible", "comfy_worker", "batch_notebook", "staged_ingest"]
 _open = safe_opener().open
 
 
 class CloudPlatformProfile(Strict):
-    """Declarative metadata for a well-known cloud/web AI platform (official API, compute hub, batch notebook, or ToS-safe ingest)."""
+    """Declarative metadata for a well-known cloud/web AI platform."""
     id: str = Field(pattern=SAFE_ID)
     name: str
-    category: Literal["video", "image", "music", "voice", "lipsync", "compute", "llm", "stock"]
+    category: PlatformCategory
     integration_mode: IntegrationMode
     default_base_url: str = ""
     api_key_env: str = ""
@@ -81,178 +75,146 @@ class CloudPlatformProfile(Strict):
     tos_note: str = ""
 
 
-def _p(
-    id: str,
-    name: str,
-    category: Literal["video", "image", "music", "voice", "lipsync", "compute", "llm", "stock"],
-    mode: IntegrationMode,
-    url: str = "",
-    env: str = "",
-    *,
-    t2v: bool = False,
-    i2v: bool = False,
-    t2i: bool = False,
-    commercial: CommercialClass = "unknown",
-    tos: str = "",
-) -> CloudPlatformProfile:
-    return CloudPlatformProfile(
-        id=id, name=name, category=category, integration_mode=mode,
-        default_base_url=url, api_key_env=env, supports_t2v=t2v, supports_i2v=i2v,
-        supports_t2i=t2i, commercial_use=commercial, tos_note=tos,
-    )
-
-
+# (id, name, category, mode, url, env, flags[t2v/i2v/t2i], tos_note)
+_PLATFORM_ROWS: tuple[tuple[str, str, PlatformCategory, IntegrationMode, str, str, str, str], ...] = (
+    ("kling", "Kling AI", "video", "official_api", "https://api.klingai.com", "KLING_API_KEY", "vii", "Official Kling REST API"),
+    ("runway", "Runway Gen-3/Gen-4", "video", "official_api", "https://api.dev.runwayml.com", "RUNWAYML_API_SECRET", "vi", "Official Runway API"),
+    ("luma", "Luma Dream Machine", "video", "official_api", "https://api.lumalabs.ai", "LUMA_API_KEY", "vii", "Official Luma API"),
+    ("hailuo", "MiniMax Hailuo", "video", "official_api", "https://api.minimax.chat", "MINIMAX_API_KEY", "vi", "Official MiniMax Hailuo API"),
+    ("seedance", "ByteDance Seedance (Ark)", "video", "official_api", "https://ark.cn-beijing.volces.com", "ARK_API_KEY", "vii", "Official Ark API"),
+    ("veo", "Google Gemini / Vertex Veo", "video", "official_api", "https://generativelanguage.googleapis.com", "GEMINI_API_KEY", "vii", "Official Veo API"),
+    ("google_flow", "Google Flow", "video", "staged_ingest", "", "", "vi", "ToS-safe FlowGate / StagedFlowTransport; zero login or CAPTCHA bypass"),
+    ("sora", "OpenAI Sora", "video", "official_api", "https://api.openai.com", "OPENAI_API_KEY", "vi", "Official OpenAI video API"),
+    ("vidu", "Vidu", "video", "official_api", "https://api.vidu.com", "VIDU_API_KEY", "vi", "Official Vidu reference/I2V API"),
+    ("pixverse", "PixVerse", "video", "official_api", "https://app-api.pixverse.ai", "PIXVERSE_API_KEY", "vi", "Official PixVerse API"),
+    ("wan_dashscope", "Alibaba Wan (DashScope)", "video", "official_api", "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY", "vii", "Official DashScope API"),
+    ("hunyuan_video", "Tencent Hunyuan Video", "video", "official_api",
+     "https://hunyuan.tencentcloudapi.com", "HUNYUAN_API_KEY", "vi", "Official Hunyuan API; check region licence"),
+    ("pika", "Pika", "video", "official_api", "https://api.pika.art", "PIKA_API_KEY", "vi", "Official Pika API or via fal.ai"),
+    ("heygen", "HeyGen", "lipsync", "official_api", "https://api.heygen.com", "HEYGEN_API_KEY", "i", "Official HeyGen API; requires consent_recorded=True"),
+    ("hedra", "Hedra", "lipsync", "official_api", "https://api.hedra.com", "HEDRA_API_KEY", "i", "Official Hedra API; requires consent_recorded=True"),
+    ("did", "D-ID", "lipsync", "official_api", "https://api.d-id.com", "DID_API_KEY", "i", "Official D-ID API; requires consent_recorded=True"),
+    ("fal", "fal.ai", "compute", "official_api", "https://queue.fal.run", "FAL_KEY", "vii", "Official fal.ai queue; requires --max-usd"),
+    ("replicate", "Replicate", "compute", "official_api", "https://api.replicate.com", "REPLICATE_API_TOKEN", "vii", "Official Replicate API; requires --max-usd"),
+    ("runpod", "RunPod Serverless / Pods", "compute", "comfy_worker", "https://api.runpod.ai", "RUNPOD_API_KEY", "vii", "Official RunPod Serverless or HTTPS Worker"),
+    ("modal", "Modal", "compute", "comfy_worker", "", "REELFORGE_MODAL_TOKEN", "vii", "User-deployed Modal HTTPS endpoint with bearer token"),
+    ("huggingface", "Hugging Face Inference Router", "compute", "official_api", "https://router.huggingface.co", "HF_TOKEN", "vii", "Official HF Inference API"),
+    ("comfydeploy", "ComfyDeploy / Comfy Cloud", "compute", "comfy_worker", "https://api.comfydeploy.com", "COMFYDEPLOY_API_KEY", "vii", "Official ComfyDeploy API"),
+    ("runninghub", "RunningHub (Cloud ComfyUI)", "compute", "comfy_worker", "https://www.runninghub.cn", "RUNNINGHUB_API_KEY", "vii", "Official RunningHub workflow API"),
+    ("colab_free", "Google Colab Free (T4 Batch)", "compute", "batch_notebook", "", "", "vii", "Offline batch notebook + Drive receipts + runtime.unassign(); zero tunnels"),
+    ("colab_pro", "Google Colab Pro (HTTPS Worker)", "compute", "comfy_worker", "", "REELFORGE_COLAB_WORKER_TOKEN", "vii", "Paid Colab Pro only; ephemeral 256-bit bearer token"),
+    ("kaggle", "Kaggle Notebooks (T4x2/P100)", "compute", "batch_notebook", "", "", "vii", "Offline batch notebook export/import with SHA-256 verification"),
+    ("lightning_ai", "Lightning AI / Vast.ai / Lambda", "compute", "comfy_worker", "", "REELFORGE_COMFY_TOKEN", "vii", "Self-hosted cloud GPU HTTPS Comfy/Media Worker"),
+    ("bfl_flux", "Black Forest Labs FLUX API", "image", "official_api", "https://api.bfl.ai", "BFL_API_KEY", "t", "Official BFL FLUX Pro/Kontext API"),
+    ("ideogram", "Ideogram", "image", "official_api", "https://api.ideogram.ai", "IDEOGRAM_API_KEY", "t", "Official Ideogram API"),
+    ("recraft", "Recraft", "image", "official_api", "https://external.api.recraft.ai", "RECRAFT_API_KEY", "t", "Official Recraft API"),
+    ("stability", "Stability AI", "image", "official_api", "https://api.stability.ai", "STABILITY_API_KEY", "it", "Official Stability AI API"),
+    ("midjourney", "Midjourney", "image", "staged_ingest", "", "", "t", "ToS-safe local export folder ingest with SHA-256; zero Discord automation"),
+    ("suno", "Suno", "music", "staged_ingest", "", "", "", "ToS-safe local export folder ingest + beatsync + license_tier gate (basic_free=forbidden); zero scraping"),
+    ("udio", "Udio", "music", "staged_ingest", "", "", "", "ToS-safe local export folder ingest + beatsync + license_tier gate; zero scraping"),
+    ("mureka", "Mureka AI Music", "music", "official_api", "https://api.mureka.ai", "MUREKA_API_KEY", "", "Official Mureka music API"),
+    ("elevenlabs", "ElevenLabs", "voice", "official_api", "https://api.elevenlabs.io", "ELEVENLABS_API_KEY", "", "Official ElevenLabs TTS/SFX/dubbing API"),
+    ("fish_audio", "Fish Audio", "voice", "official_api", "https://api.fish.audio", "FISH_API_KEY", "", "Official Fish Audio multilingual TTS API"),
+    ("cartesia", "Cartesia Sonic", "voice", "official_api", "https://api.cartesia.ai", "CARTESIA_API_KEY", "", "Official Cartesia voice API"),
+    ("openai", "OpenAI", "llm", "openai_compatible", "https://api.openai.com/v1", "OPENAI_API_KEY", "", "Official OpenAI API"),
+    ("anthropic", "Anthropic Claude", "llm", "official_api", "https://api.anthropic.com", "ANTHROPIC_API_KEY", "", "Official Anthropic Messages API"),
+    ("gemini", "Google Gemini", "llm", "openai_compatible",
+     "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", "", "Official Gemini OpenAI-compatible API"),
+    ("openrouter", "OpenRouter", "llm", "openai_compatible", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", "", "Official OpenRouter multi-model router"),
+    ("deepseek", "DeepSeek API", "llm", "openai_compatible", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", "", "Official DeepSeek API"),
+    ("groq", "Groq", "llm", "openai_compatible", "https://api.groq.com/openai/v1", "GROQ_API_KEY", "", "Official Groq API"),
+    ("together", "Together AI", "llm", "openai_compatible", "https://api.together.xyz/v1", "TOGETHER_API_KEY", "t", "Official Together AI API"),
+    ("fireworks", "Fireworks AI", "llm", "openai_compatible", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", "", "Official Fireworks AI API"),
+    ("pexels", "Pexels", "stock", "official_api", "https://api.pexels.com", "PEXELS_API_KEY", "", "Official Pexels video/photo API"),
+    ("pixabay", "Pixabay", "stock", "official_api", "https://pixabay.com/api", "PIXABAY_API_KEY", "", "Official Pixabay video/audio API"),
+    ("freesound", "Freesound", "stock", "official_api", "https://freesound.org/apiv2", "FREESOUND_API_KEY", "", "Official Freesound API; filter CC0 for commercial use"),
+)
 KNOWN_CLOUD_PLATFORMS: dict[str, CloudPlatformProfile] = {
-    p.id: p
-    for p in (
-        # --- Video Generation APIs & Staged Web Platforms ---
-        _p("kling", "Kling AI", "video", "official_api", "https://api.klingai.com", "KLING_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official Kling REST API"),
-        _p("runway", "Runway Gen-3/Gen-4", "video", "official_api", "https://api.dev.runwayml.com", "RUNWAYML_API_SECRET", t2v=True, i2v=True, tos="Official Runway API"),
-        _p("luma", "Luma Dream Machine", "video", "official_api", "https://api.lumalabs.ai", "LUMA_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official Luma API"),
-        _p("hailuo", "MiniMax Hailuo", "video", "official_api", "https://api.minimax.chat", "MINIMAX_API_KEY", t2v=True, i2v=True, tos="Official MiniMax Hailuo API"),
-        _p("seedance", "ByteDance Seedance (Ark)", "video", "official_api",
-           "https://ark.cn-beijing.volces.com", "ARK_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official Ark API"),
-        _p("veo", "Google Gemini / Vertex Veo", "video", "official_api",
-           "https://generativelanguage.googleapis.com", "GEMINI_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official Veo API"),
-        _p("google_flow", "Google Flow", "video", "staged_ingest", t2v=True, i2v=True, tos="ToS-safe FlowGate / StagedFlowTransport; zero login or CAPTCHA bypass"),
-        _p("sora", "OpenAI Sora", "video", "official_api", "https://api.openai.com", "OPENAI_API_KEY", t2v=True, i2v=True, tos="Official OpenAI video API"),
-        _p("vidu", "Vidu", "video", "official_api", "https://api.vidu.com", "VIDU_API_KEY", t2v=True, i2v=True, tos="Official Vidu reference/I2V API"),
-        _p("pixverse", "PixVerse", "video", "official_api", "https://app-api.pixverse.ai", "PIXVERSE_API_KEY", t2v=True, i2v=True, tos="Official PixVerse API"),
-        _p("wan_dashscope", "Alibaba Wan (DashScope)", "video", "official_api",
-           "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official DashScope API"),
-        _p("hunyuan_video", "Tencent Hunyuan Video", "video", "official_api",
-           "https://hunyuan.tencentcloudapi.com", "HUNYUAN_API_KEY", t2v=True, i2v=True, tos="Official Hunyuan API; check region licence"),
-        _p("pika", "Pika", "video", "official_api", "https://api.pika.art", "PIKA_API_KEY", t2v=True, i2v=True, tos="Official Pika API or via fal.ai"),
-        # --- Talking-Head & Lip-Sync Platforms ---
-        _p("heygen", "HeyGen", "lipsync", "official_api", "https://api.heygen.com", "HEYGEN_API_KEY", i2v=True, tos="Official HeyGen API; requires consent_recorded=True"),
-        _p("hedra", "Hedra", "lipsync", "official_api", "https://api.hedra.com", "HEDRA_API_KEY", i2v=True, tos="Official Hedra API; requires consent_recorded=True"),
-        _p("did", "D-ID", "lipsync", "official_api", "https://api.d-id.com", "DID_API_KEY", i2v=True, tos="Official D-ID API; requires consent_recorded=True"),
-        # --- Cloud GPU / Serverless Inference / Notebooks ---
-        _p("fal", "fal.ai", "compute", "official_api", "https://queue.fal.run", "FAL_KEY", t2v=True, i2v=True, t2i=True, tos="Official fal.ai queue; requires --max-usd"),
-        _p("replicate", "Replicate", "compute", "official_api",
-           "https://api.replicate.com", "REPLICATE_API_TOKEN", t2v=True, i2v=True, t2i=True, tos="Official Replicate API; requires --max-usd"),
-        _p("runpod", "RunPod Serverless / Pods", "compute", "comfy_worker",
-           "https://api.runpod.ai", "RUNPOD_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official RunPod Serverless or HTTPS Worker"),
-        _p("modal", "Modal", "compute", "comfy_worker",
-           "", "REELFORGE_MODAL_TOKEN", t2v=True, i2v=True, t2i=True, tos="User-deployed Modal HTTPS endpoint with bearer token"),
-        _p("huggingface", "Hugging Face Inference Router", "compute", "official_api",
-           "https://router.huggingface.co", "HF_TOKEN", t2v=True, i2v=True, t2i=True, tos="Official HF Inference API"),
-        _p("comfydeploy", "ComfyDeploy / Comfy Cloud", "compute", "comfy_worker",
-           "https://api.comfydeploy.com", "COMFYDEPLOY_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official ComfyDeploy API"),
-        _p("runninghub", "RunningHub (Cloud ComfyUI)", "compute", "comfy_worker",
-           "https://www.runninghub.cn", "RUNNINGHUB_API_KEY", t2v=True, i2v=True, t2i=True, tos="Official RunningHub workflow API"),
-        _p("colab_free", "Google Colab Free (T4 Batch)", "compute", "batch_notebook",
-           t2v=True, i2v=True, t2i=True, tos="Offline batch notebook + Drive receipts + runtime.unassign(); zero tunnels"),
-        _p("colab_pro", "Google Colab Pro (HTTPS Worker)", "compute", "comfy_worker",
-           "", "REELFORGE_COLAB_WORKER_TOKEN", t2v=True, i2v=True, t2i=True, tos="Paid Colab Pro only; ephemeral 256-bit bearer token"),
-        _p("kaggle", "Kaggle Notebooks (T4x2/P100)", "compute", "batch_notebook",
-           t2v=True, i2v=True, t2i=True, tos="Offline batch notebook export/import with SHA-256 verification"),
-        _p("lightning_ai", "Lightning AI / Vast.ai / Lambda", "compute", "comfy_worker",
-           "", "REELFORGE_COMFY_TOKEN", t2v=True, i2v=True, t2i=True, tos="Self-hosted cloud GPU HTTPS Comfy/Media Worker"),
-        # --- Image Generation APIs & Staged Web Platforms ---
-        _p("bfl_flux", "Black Forest Labs FLUX API", "image", "official_api", "https://api.bfl.ai", "BFL_API_KEY", t2i=True, tos="Official BFL FLUX Pro/Kontext API"),
-        _p("ideogram", "Ideogram", "image", "official_api", "https://api.ideogram.ai", "IDEOGRAM_API_KEY", t2i=True, tos="Official Ideogram API"),
-        _p("recraft", "Recraft", "image", "official_api", "https://external.api.recraft.ai", "RECRAFT_API_KEY", t2i=True, tos="Official Recraft API"),
-        _p("stability", "Stability AI", "image", "official_api", "https://api.stability.ai", "STABILITY_API_KEY", t2i=True, i2v=True, tos="Official Stability AI API"),
-        _p("midjourney", "Midjourney", "image", "staged_ingest", t2i=True, tos="ToS-safe local export folder ingest with SHA-256; zero Discord automation"),
-        # --- Music & Voice Platforms ---
-        _p("suno", "Suno", "music", "staged_ingest", tos="ToS-safe local export folder ingest + beatsync + license_tier gate (basic_free=forbidden); zero scraping"),
-        _p("udio", "Udio", "music", "staged_ingest", tos="ToS-safe local export folder ingest + beatsync + license_tier gate; zero scraping"),
-        _p("mureka", "Mureka AI Music", "music", "official_api", "https://api.mureka.ai", "MUREKA_API_KEY", tos="Official Mureka music API"),
-        _p("elevenlabs", "ElevenLabs", "voice", "official_api", "https://api.elevenlabs.io", "ELEVENLABS_API_KEY", tos="Official ElevenLabs TTS/SFX/dubbing API"),
-        _p("fish_audio", "Fish Audio", "voice", "official_api", "https://api.fish.audio", "FISH_API_KEY", tos="Official Fish Audio multilingual TTS API"),
-        _p("cartesia", "Cartesia Sonic", "voice", "official_api", "https://api.cartesia.ai", "CARTESIA_API_KEY", tos="Official Cartesia voice API"),
-        # --- LLM & Multimodal Planning APIs ---
-        _p("openai", "OpenAI", "llm", "openai_compatible", "https://api.openai.com/v1", "OPENAI_API_KEY", tos="Official OpenAI API"),
-        _p("anthropic", "Anthropic Claude", "llm", "official_api", "https://api.anthropic.com", "ANTHROPIC_API_KEY", tos="Official Anthropic Messages API"),
-        _p("gemini", "Google Gemini", "llm", "openai_compatible",
-           "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY", tos="Official Gemini OpenAI-compatible API"),
-        _p("openrouter", "OpenRouter", "llm", "openai_compatible", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", tos="Official OpenRouter multi-model router"),
-        _p("deepseek", "DeepSeek API", "llm", "openai_compatible", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY", tos="Official DeepSeek API"),
-        _p("groq", "Groq", "llm", "openai_compatible", "https://api.groq.com/openai/v1", "GROQ_API_KEY", tos="Official Groq API"),
-        _p("together", "Together AI", "llm", "openai_compatible", "https://api.together.xyz/v1", "TOGETHER_API_KEY", t2i=True, tos="Official Together AI API"),
-        _p("fireworks", "Fireworks AI", "llm", "openai_compatible", "https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", tos="Official Fireworks AI API"),
-        # --- Stock Media & SFX ---
-        _p("pexels", "Pexels", "stock", "official_api", "https://api.pexels.com", "PEXELS_API_KEY", tos="Official Pexels video/photo API"),
-        _p("pixabay", "Pixabay", "stock", "official_api", "https://pixabay.com/api", "PIXABAY_API_KEY", tos="Official Pixabay video/audio API"),
-        _p("freesound", "Freesound", "stock", "official_api", "https://freesound.org/apiv2", "FREESOUND_API_KEY", tos="Official Freesound API; filter CC0 for commercial use"),
+    pid: CloudPlatformProfile(
+        id=pid, name=name, category=cat, integration_mode=mode, default_base_url=url, api_key_env=env,
+        supports_t2v="v" in flags, supports_i2v="i" in flags, supports_t2i=("t" in flags or flags == "vii"), tos_note=tos,
     )
+    for pid, name, cat, mode, url, env, flags, tos in _PLATFORM_ROWS
 }
 
 
 def list_known_platforms(category: str | None = None) -> list[dict[str, Any]]:
     """Return privacy-safe status of all built-in cloud/web platform profiles (whether API key env is set)."""
-    out: list[dict[str, Any]] = []
-    for p in KNOWN_CLOUD_PLATFORMS.values():
-        if category and p.category != category:
-            continue
-        out.append({
-            "id": p.id,
-            "name": p.name,
-            "category": p.category,
-            "integration_mode": p.integration_mode,
-            "api_key_env": p.api_key_env or None,
-            "api_key_env_set": bool(p.api_key_env and os.environ.get(p.api_key_env, "").strip()),
-            "supports_t2v": p.supports_t2v,
-            "supports_i2v": p.supports_i2v,
-            "supports_t2i": p.supports_t2i,
-            "commercial_class": p.commercial_use,
-            "tos_note": p.tos_note,
-        })
-    return out
+    return [
+        {
+            "id": p.id, "name": p.name, "category": p.category, "integration_mode": p.integration_mode,
+            "api_key_env": p.api_key_env or None, "api_key_env_set": bool(p.api_key_env and os.environ.get(p.api_key_env, "").strip()),
+            "supports_t2v": p.supports_t2v, "supports_i2v": p.supports_i2v, "supports_t2i": p.supports_t2i,
+            "commercial_class": p.commercial_use, "tos_note": p.tos_note,
+        }
+        for p in KNOWN_CLOUD_PLATFORMS.values()
+        if not category or p.category == category
+    ]
 
 
 def _scan_raw_for_secrets(obj: Any, path: str = "providers.yaml") -> None:
     """Recursively reject inline secret keys, custom headers, and secret-like literal values."""
     if isinstance(obj, dict):
         for k, v in obj.items():
-            key_l = str(k).strip().lower()
-            if key_l in FORBIDDEN_KEY_NAMES:
+            if str(k).strip().lower() in FORBIDDEN_KEY_NAMES:
                 raise ValueError(f"{path}.{k}: inline secrets or custom headers are forbidden; use api_key_env instead")
             _scan_raw_for_secrets(v, f"{path}.{k}")
     elif isinstance(obj, (list, tuple)):
         for i, item in enumerate(obj):
             _scan_raw_for_secrets(item, f"{path}[{i}]")
-    elif isinstance(obj, str):
-        if SECRET_VALUE_RX.search(obj):
-            raise ValueError(f"{path}: literal credential/token prefix detected; store keys in environment variables only")
+    elif isinstance(obj, str) and SECRET_VALUE_RX.search(obj):
+        raise ValueError(f"{path}: literal credential/token prefix detected; store keys in environment variables only")
 
 
-def _validate_safe_url(raw_url: str, field_name: str = "base_url") -> tuple[str, bool]:
-    """Validate HTTPS or loopback URL with zero embedded credentials or query strings. Returns (clean_url, is_loopback)."""
+def validate_safe_url(
+    raw_url: str,
+    field_name: str = "base_url",
+    *,
+    allow_query: bool = False,
+    allow_loopback: bool = True,
+    block_local_gpu: bool = False,
+    error_cls: type[Exception] = ValueError,
+) -> tuple[str, bool]:
+    """Validate HTTPS or loopback URL with SSRF/IP checks and zero embedded userinfo/fragments. Returns (clean_url, is_loopback)."""
     url = raw_url.strip()
     if not url:
-        raise ValueError(f"{field_name} cannot be empty")
+        raise error_cls(f"{field_name} cannot be empty")
     u = urllib.parse.urlsplit(url)
     if u.username or u.password:
-        raise ValueError(f"{field_name}: embedded userinfo credentials are forbidden")
-    if u.query or u.fragment:
-        raise ValueError(f"{field_name}: query parameters and fragments are forbidden (avoid leaking tokens in URLs)")
+        raise error_cls(f"{field_name}: embedded userinfo credentials are forbidden")
+    if u.fragment or (not allow_query and u.query):
+        raise error_cls(f"{field_name}: query parameters and fragments are forbidden (avoid leaking tokens in URLs)")
     host = (u.hostname or "").lower()
     if not host:
-        raise ValueError(f"{field_name}: missing host")
-    # Block cloud metadata, RFC1918, CGNAT, 0.0.0.0, 127.0.0.2, [::ffff:127.0.0.1] IP literals at load time
-    is_ip = False
+        raise error_cls(f"{field_name}: missing host")
     try:
         ipaddress.ip_address(host)
-        is_ip = True
     except ValueError:
-        is_ip = False
-    if is_ip:
+        pass
+    else:
         try:
             validate_ip(host, allow_local=is_local_host(host))
         except SSRFError as e:
-            raise ValueError(f"{field_name}: {e}") from None
+            raise error_cls(f"{field_name}: {e}") from None
     loopback = is_local_host(host)
-    if loopback:
+    local = loopback or is_local(url)
+    if local:
+        if block_local_gpu and local_gpu_disabled():
+            raise error_cls(f"{field_name} points to localhost while local GPU is disabled (--no-local-gpu)")
+        if not allow_loopback:
+            raise error_cls(f"{field_name} points to localhost; pass allow_loopback=True for local tunnel testing")
+        if not loopback:
+            raise error_cls(f"{field_name}: non-loopback local/private address is forbidden")
         if u.scheme not in ("http", "https"):
-            raise ValueError(f"{field_name}: unsupported scheme {u.scheme!r}; use https:// or localhost")
+            raise error_cls(f"{field_name}: unsupported scheme {u.scheme!r}; use https:// or localhost")
         return url.rstrip("/"), True
-    if is_local(url):
-        raise ValueError(f"{field_name}: non-loopback local/private address is forbidden")
     if u.scheme != "https":
-        raise ValueError(f"{field_name}: non-local endpoints must use https://")
+        raise error_cls(f"{field_name}: non-local endpoints must use https://")
     return url.rstrip("/"), False
+
+
+def _validate_safe_url(raw_url: str, field_name: str = "base_url") -> tuple[str, bool]:
+    return validate_safe_url(raw_url, field_name, allow_query=False, allow_loopback=True, block_local_gpu=False, error_cls=ValueError)
 
 
 class ProviderEntry(Strict):
@@ -270,15 +232,13 @@ class ProviderEntry(Strict):
     def _check(self):
         clean, loopback = _validate_safe_url(self.base_url, f"provider {self.id}.base_url")
         object.__setattr__(self, "base_url", clean)
-        if self.api_key_env:
-            if not API_KEY_ENV_RX.match(self.api_key_env):
-                raise ValueError(
-                    f"provider {self.id}.api_key_env {self.api_key_env!r} is outside the allowed env prefix list "
-                    "(REELFORGE_*, FAL_KEY, PEXELS_API_KEY, PIXABAY_API_KEY)"
-                )
-        if self.health_path:
-            if any(ch in self.health_path for ch in (" ", "\t", "\r", "\n", "#", "?")) or "://" in self.health_path or ".." in self.health_path:
-                raise ValueError(f"provider {self.id}.health_path must be a clean relative path without whitespace, fragments, or query strings")
+        if self.api_key_env and not API_KEY_ENV_RX.match(self.api_key_env):
+            raise ValueError(
+                f"provider {self.id}.api_key_env {self.api_key_env!r} is outside the allowed env prefix list "
+                "(REELFORGE_*, FAL_KEY, PEXELS_API_KEY, PIXABAY_API_KEY)"
+            )
+        if self.health_path and (any(ch in self.health_path for ch in (" ", "\t", "\r", "\n", "#", "?")) or "://" in self.health_path or ".." in self.health_path):
+            raise ValueError(f"provider {self.id}.health_path must be a clean relative path without whitespace, fragments, or query strings")
         if loopback and self.accelerator == "cpu":
             if self.category not in CPU_EXEMPT_CATEGORIES:
                 raise ValueError(
@@ -286,15 +246,12 @@ class ProviderEntry(Strict):
                     f"(only {sorted(CPU_EXEMPT_CATEGORIES)} may claim CPU exemption)"
                 )
             if not self.health_path.strip():
-                raise ValueError(
-                    f"provider {self.id}: loopback accelerator='cpu' requires an explicit health_path for pre-flight GPU verification"
-                )
+                raise ValueError(f"provider {self.id}: loopback accelerator='cpu' requires an explicit health_path for pre-flight GPU verification")
         return self
 
     @property
     def is_loopback(self) -> bool:
-        u = urllib.parse.urlsplit(self.base_url)
-        return is_local(self.base_url) or is_local_host((u.hostname or "").lower())
+        return is_local(self.base_url) or is_local_host((urllib.parse.urlsplit(self.base_url).hostname or "").lower())
 
     @property
     def host_class(self) -> Literal["loopback", "remote_https"]:
@@ -302,30 +259,18 @@ class ProviderEntry(Strict):
 
     def api_key(self) -> str:
         """Return token only for HTTPS endpoints (never sent over plain HTTP)."""
-        if not self.api_key_env or not self.base_url.startswith("https://"):
-            return ""
-        return os.environ.get(self.api_key_env, "").strip()
+        return os.environ.get(self.api_key_env, "").strip() if self.api_key_env and self.base_url.startswith("https://") else ""
 
     def blocked_by_local_gpu_lock(self) -> bool:
-        """True when local GPU lock forbids contacting this loopback endpoint."""
-        if not local_gpu_disabled() or not self.is_loopback:
-            return False
-        if self.category in CPU_EXEMPT_CATEGORIES and self.accelerator == "cpu":
-            return False
-        return True
+        return bool(local_gpu_disabled() and self.is_loopback and not (self.category in CPU_EXEMPT_CATEGORIES and self.accelerator == "cpu"))
 
     def safe_summary(self) -> dict[str, Any]:
         """Privacy-safe representation for doctor / MCP (never exposes raw private URL or token)."""
         return {
-            "id": self.id,
-            "category": self.category,
-            "host_class": self.host_class,
-            "accelerator": self.accelerator,
-            "commercial_class": self.commercial_use,
-            "api_key_env": self.api_key_env or None,
+            "id": self.id, "category": self.category, "host_class": self.host_class, "accelerator": self.accelerator,
+            "commercial_class": self.commercial_use, "api_key_env": self.api_key_env or None,
             "api_key_env_set": bool(self.api_key_env and os.environ.get(self.api_key_env, "").strip()),
-            "enabled": self.enabled,
-            "blocked_by_local_gpu_lock": self.blocked_by_local_gpu_lock(),
+            "enabled": self.enabled, "blocked_by_local_gpu_lock": self.blocked_by_local_gpu_lock(),
         }
 
 
@@ -335,8 +280,7 @@ class ProviderRegistry(Strict):
 
     @model_validator(mode="after")
     def _unique_ids(self):
-        ids = [p.id for p in self.providers]
-        if len(set(ids)) != len(ids):
+        if len({p.id for p in self.providers}) != len(self.providers):
             raise ValueError("duplicate provider id in providers.yaml")
         return self
 
@@ -349,12 +293,10 @@ class ProviderRegistry(Strict):
 
 def providers_file() -> Path:
     """Resolve the authoritative providers.yaml path (never CWD or brief directory)."""
-    explicit = (env_get("PROVIDERS_FILE", "") or "").strip()
-    if explicit:
+    if explicit := (env_get("PROVIDERS_FILE", "") or "").strip():
         return Path(explicit).expanduser().resolve()
     base = (env_get("STATE_DIR", "") or "").strip()
-    root = Path(base).expanduser().resolve() if base else (Path.home() / ".reelforge")
-    return root / "providers.yaml"
+    return (Path(base).expanduser().resolve() if base else (Path.home() / ".reelforge")) / "providers.yaml"
 
 
 def load_providers(path: Path | None = None) -> ProviderRegistry:
@@ -374,17 +316,11 @@ def load_providers(path: Path | None = None) -> ProviderRegistry:
 def verify_endpoint_allowed(entry: ProviderEntry, *, timeout: float = 3.0) -> None:
     """Enforce --no-local-gpu lock and verify loopback accelerator='cpu' health does not report GPU/VRAM."""
     if entry.blocked_by_local_gpu_lock():
-        raise BackendError(
-            f"provider {entry.id}: blocked loopback endpoint while local GPU is disabled "
-            "(--no-local-gpu / REELFORGE_DISABLE_LOCAL_GPU=1)"
-        )
+        raise BackendError(f"provider {entry.id}: blocked loopback endpoint while local GPU is disabled (--no-local-gpu / REELFORGE_DISABLE_LOCAL_GPU=1)")
     if local_gpu_disabled() and entry.is_loopback and entry.accelerator == "cpu":
         if not entry.health_path.strip():
-            raise BackendError(
-                f"provider {entry.id}: loopback accelerator='cpu' requires health_path when local GPU is disabled"
-            )
-        url = entry.base_url + "/" + entry.health_path.lstrip("/")
-        req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+            raise BackendError(f"provider {entry.id}: loopback accelerator='cpu' requires health_path when local GPU is disabled")
+        req = urllib.request.Request(entry.base_url + "/" + entry.health_path.lstrip("/"), headers={"Accept": "application/json"}, method="GET")
         try:
             with _open(req, timeout=timeout) as r:
                 body = r.read(65536).decode("utf-8", "replace")
@@ -397,59 +333,51 @@ def verify_endpoint_allowed(entry: ProviderEntry, *, timeout: float = 3.0) -> No
         _assert_no_gpu_in_health(entry.id, payload)
 
 
-_GPU_HARD_RX = re.compile(
-    r"(?:cuda|rocm|vulkan|directml|tensorrt|dmlexecutionprovider|nvidia|geforce|\brtx\b|radeon)"
-    r"|(?:^|[^a-z0-9])(mps|dml)(?:[^a-z0-9]|$)"
-)
+_GPU_HARD_RX = re.compile(r"(?:cuda|rocm|vulkan|directml|tensorrt|dmlexecutionprovider|nvidia|geforce|\brtx\b|radeon)|(?:^|[^a-z0-9])(mps|dml)(?:[^a-z0-9]|$)")
 _GPU_SOFT_RX = re.compile(r"(?:^|[^a-z0-9])(gpu|vram)(?:[^a-z0-9]|$)")
-_GPU_NEGATED_RX = re.compile(
-    r"(?:no[\s_-]+(?:gpu|vram)|(?:use_gpu|has_gpu|gpu|vram(?:_used|_total|_mb|_free)?)\s*[:=]\s*(?:false|0(?:\.0+)?|none|off|no)(?:\s|$|[,;}\]\"']))"
-)
+_GPU_NEGATED_RX = re.compile(r"(?:no[\s_-]+(?:gpu|vram)|(?:use_gpu|has_gpu|gpu|vram(?:_used|_total|_mb|_free)?)\s*[:=]\s*(?:false|0(?:\.0+)?|none|off|no)(?:\s|$|[,;}\]\"']))")
+_GPU_TOKENS = ("cuda", "rocm", "vulkan", "mps", "directml", "dml", "tensorrt", "gpu")
+_VRAM_KEYS = frozenset({"vram_total", "vram_total_mb", "vram_mb", "vram_used", "vram_free", "gpu_memory_mb", "gpu_count"})
+_FLAG_KEYS = frozenset({"gpu", "use_gpu", "has_gpu", "cuda", "cuda_available"})
+_NAME_KEYS = frozenset({"gpu_name", "gpu_model", "gpu_device", "cuda_device"})
+_DEV_KEYS = frozenset({"device", "devices", "backend", "backends", "accelerator", "accelerators", "runtime", "provider", "providers", "execution_providers", "hardware"})
 
 
 def _str_reports_gpu(text: str) -> bool:
     low = text.lower()
-    if _GPU_HARD_RX.search(low):
-        return True
-    cleaned = _GPU_NEGATED_RX.sub(" ", low)
-    return bool(_GPU_SOFT_RX.search(cleaned))
+    return bool(_GPU_HARD_RX.search(low) or _GPU_SOFT_RX.search(_GPU_NEGATED_RX.sub(" ", low)))
 
 
 def _assert_no_gpu_in_health(provider_id: str, payload: Any) -> None:
     """Reject any loopback health payload that reports GPU/VRAM backends under --no-local-gpu."""
-    gpu_tokens = ("cuda", "rocm", "vulkan", "mps", "directml", "dml", "tensorrt", "gpu")
     if isinstance(payload, dict):
         for k, v in payload.items():
             kl = str(k).lower()
-            if kl in ("vram_total", "vram_total_mb", "vram_mb", "vram_used", "vram_free", "gpu_memory_mb", "gpu_count"):
+            if kl in _VRAM_KEYS:
                 try:
-                    num = float(re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)", v).group(1)) if isinstance(v, str) and re.match(r"^\s*[0-9]", v) else float(v)
+                    num = float(m.group(1)) if isinstance(v, str) and (m := re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)", v)) else float(v)
                     if num > 0:
                         raise BackendError(f"provider {provider_id}: loopback health reported {k}={v} while local GPU is disabled")
                 except (TypeError, ValueError):
                     pass
-            if kl in ("gpu", "use_gpu", "has_gpu", "cuda", "cuda_available"):
-                if (
-                    v is True
-                    or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)
-                    or (isinstance(v, str) and v.strip().lower() in ("true", "yes", "1", "on"))
-                ):
-                    raise BackendError(f"provider {provider_id}: loopback health reported {k}={v!r} while local GPU is disabled")
-            if kl in ("gpu_name", "gpu_model", "gpu_device", "cuda_device"):
-                if isinstance(v, str) and v.strip() and v.strip().lower() not in ("none", "null", "false", "cpu", "n/a", "0"):
-                    raise BackendError(f"provider {provider_id}: loopback health reported {k}={v!r} while local GPU is disabled")
-            if kl in ("device", "devices", "backend", "backends", "accelerator", "accelerators", "runtime", "provider", "providers", "execution_providers", "hardware"):
-                vals = v if isinstance(v, (list, tuple)) else (v,)
-                for item in vals:
-                    if isinstance(item, str) and (any(tok in item.lower() for tok in gpu_tokens) or _str_reports_gpu(item)):
+            elif kl in _FLAG_KEYS and (
+                v is True
+                or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0)
+                or (isinstance(v, str) and v.strip().lower() in ("true", "yes", "1", "on"))
+            ):
+                raise BackendError(f"provider {provider_id}: loopback health reported {k}={v!r} while local GPU is disabled")
+            elif kl in _NAME_KEYS and isinstance(v, str) and v.strip() and v.strip().lower() not in ("none", "null", "false", "cpu", "n/a", "0"):
+                raise BackendError(f"provider {provider_id}: loopback health reported {k}={v!r} while local GPU is disabled")
+            elif kl in _DEV_KEYS:
+                for item in (v if isinstance(v, (list, tuple)) else (v,)):
+                    if isinstance(item, str) and (any(tok in item.lower() for tok in _GPU_TOKENS) or _str_reports_gpu(item)):
                         raise BackendError(f"provider {provider_id}: loopback health reported {k}={item!r} while local GPU is disabled")
             _assert_no_gpu_in_health(provider_id, v)
     elif isinstance(payload, (list, tuple)):
         for item in payload:
             _assert_no_gpu_in_health(provider_id, item)
-    elif isinstance(payload, str):
-        if _str_reports_gpu(payload):
-            raise BackendError(f"provider {provider_id}: loopback health reported GPU backend while local GPU is disabled")
+    elif isinstance(payload, str) and _str_reports_gpu(payload):
+        raise BackendError(f"provider {provider_id}: loopback health reported GPU backend while local GPU is disabled")
 
 
 def _safe_error(e: Exception) -> str:
@@ -468,32 +396,11 @@ def capabilities_summary(path: Path | None = None) -> dict[str, Any]:
     """Return privacy-safe summary of configured providers and built-in cloud/web platform readiness."""
     target = Path(path).resolve() if path is not None else providers_file()
     known = list_known_platforms()
-    ready_known = [p["id"] for p in known if p["api_key_env_set"]]
+    base = {"known_platform_count": len(known), "ready_known_platforms": [p["id"] for p in known if p["api_key_env_set"]]}
     if not target.is_file():
-        return {
-            "configured": False,
-            "count": 0,
-            "providers": [],
-            "known_platform_count": len(known),
-            "ready_known_platforms": ready_known,
-            "errors": [],
-        }
+        return {"configured": False, "count": 0, "providers": [], "errors": [], **base}
     try:
         reg = load_providers(target)
     except (ValidationError, ValueError, OSError, yaml.YAMLError) as e:
-        return {
-            "configured": True,
-            "count": 0,
-            "providers": [],
-            "known_platform_count": len(known),
-            "ready_known_platforms": ready_known,
-            "errors": [_safe_error(e)],
-        }
-    return {
-        "configured": True,
-        "count": len(reg.providers),
-        "providers": [p.safe_summary() for p in reg.providers],
-        "known_platform_count": len(known),
-        "ready_known_platforms": ready_known,
-        "errors": [],
-    }
+        return {"configured": True, "count": 0, "providers": [], "errors": [_safe_error(e)], **base}
+    return {"configured": True, "count": len(reg.providers), "providers": [p.safe_summary() for p in reg.providers], "errors": [], **base}

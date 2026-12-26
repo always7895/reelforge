@@ -29,10 +29,14 @@ SCENES = Path(__file__).with_name("manim_scenes.py")
 
 
 class ManimSpec(Strict):
-    kind: Literal["bars", "line", "steps", "formula"]
+    kind: Literal["bars", "line", "steps", "formula", "graph", "code_walkthrough"]
     title: str = Field(min_length=1, max_length=80)
-    labels: tuple[str, ...] = Field(min_length=1, max_length=12)  # bars and line: one per value. steps: list items. formula: LaTeX lines
+    labels: tuple[str, ...] = Field(min_length=1, max_length=16)  # bars/line: values; steps: items; formula: LaTeX; graph: nodes; code_walkthrough: lines
     values: tuple[float, ...] = ()
+    edges: tuple[tuple[int, int], ...] = ()  # graph: directed (src_idx, dst_idx) pairs; empty defaults to sequential chain
+    language: str = Field(default="", max_length=24)  # code_walkthrough: syntax highlight language hint
+    highlights: tuple[int, ...] = ()  # code_walkthrough: ordered 0-based line indices to spotlight
+    notes: tuple[str, ...] = ()  # code_walkthrough: optional per-step spotlight annotations
     unit: str = Field(default="", max_length=8)
     source: str = ""  # where the numbers come from; kept in the plan for review, not drawn
     aspect: Literal["9:16", "16:9"] = "9:16"
@@ -45,11 +49,17 @@ class ManimSpec(Strict):
 
     @model_validator(mode="after")
     def _data(self):
-        if any(not x.strip() for x in self.labels):
-            raise ValueError("a label is empty")
+        n = len(self.labels)
+        if self.kind != "code_walkthrough":
+            if n > 12:
+                raise ValueError(f"{self.kind} accepts at most 12 labels")
+            if any(not x.strip() for x in self.labels):
+                raise ValueError("a label is empty")
+        elif not any(x.strip() for x in self.labels):
+            raise ValueError("code_walkthrough needs at least one non-empty line")
         if self.kind in ("bars", "line"):
-            if len(self.values) != len(self.labels):
-                raise ValueError(f"{len(self.labels)} labels for {len(self.values)} values")
+            if len(self.values) != n:
+                raise ValueError(f"{n} labels for {len(self.values)} values")
             if not all(abs(v) < float("inf") for v in self.values) or not any(self.values):
                 raise ValueError("values must be finite and not all zero")
             if self.kind == "bars" and min(self.values) < 0:
@@ -58,13 +68,38 @@ class ManimSpec(Strict):
                 raise ValueError("a line needs two values")
         elif self.values:
             raise ValueError(f"{self.kind} does not use values")
-        if self.frames < 6 + 2 * len(self.labels):
+        if self.kind == "graph":
+            if n < 2:
+                raise ValueError("a graph needs at least two nodes")
+            if len(self.edges) > 32:
+                raise ValueError("a graph accepts at most 32 edges")
+            for u, v in self.edges:
+                if not (0 <= u < n and 0 <= v < n) or u == v:
+                    raise ValueError(f"invalid graph edge ({u}, {v}) for {n} nodes")
+        elif self.edges:
+            raise ValueError(f"{self.kind} does not use edges")
+        if self.kind == "code_walkthrough":
+            for idx in self.highlights:
+                if not (0 <= idx < n):
+                    raise ValueError(f"highlight index {idx} out of range for {n} lines")
+            step_n = len(self.highlights) if self.highlights else sum(bool(x.strip()) for x in self.labels)
+            if self.notes and len(self.notes) != step_n:
+                raise ValueError(f"{len(self.notes)} notes for {step_n} spotlight steps")
+        elif self.language or self.highlights or self.notes:
+            raise ValueError(f"{self.kind} does not use language, highlights, or notes")
+        min_steps = (len(self.highlights) if self.highlights else sum(bool(x.strip()) for x in self.labels)) if self.kind == "code_walkthrough" else n
+        if self.frames < 6 + 2 * min_steps:
             raise ValueError("too few frames for this many labels")
         return self
 
     def resolve(self) -> dict:
         width, height = SIZES[self.aspect]
-        return {**self.model_dump(mode="json"), "width": width, "height": height}
+        data = {**self.model_dump(mode="json"), "width": width, "height": height}
+        if self.kind == "graph" and not self.edges:
+            data["edges"] = [[i, i + 1] for i in range(len(self.labels) - 1)]
+        if self.kind == "code_walkthrough" and not self.highlights:
+            data["highlights"] = [i for i, ln in enumerate(self.labels) if ln.strip()]
+        return data
 
 
 def command(spec: ManimSpec, folder, python: str | None = None) -> list[str]:

@@ -20,18 +20,18 @@ from reelforge.media import luminance
 ALIGN = {"bottom": 2, "center": 5, "top": 8}
 
 
-def srt(words: Words) -> str:
+def srt(words: Words, *, max_words: int | None = None) -> str:
     def clock(s: float) -> str:
         ms = round(s * 1000)
         return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
 
-    return "\n".join(f"{i}\n{clock(c.start_s)} --> {clock(c.end_s)}\n{c.text.replace('-->', '->')}\n" for i, c in enumerate(words.cues(), 1))
+    return "\n".join(f"{i}\n{clock(c.start_s)} --> {clock(c.end_s)}\n{c.text.replace('-->', '->')}\n" for i, c in enumerate(words.cues(max_words=max_words), 1))
 
 
 def ass(words: Words, width: int = 1080, height: int = 1920, *, color: str = "#FFFFFF", highlight_color: str = "#FFC83D", size: float = 0.06,
         position: str = "bottom", font: str = "Noto Sans CJK TC", safe_area: SafeArea | dict | None = None,
         speaker_colors: Mapping[str, str] | None = None, keywords: Sequence[str] = (),
-        keyword_color: str | None = None) -> str:
+        keyword_color: str | None = None, max_words: int | None = None) -> str:
     def paint(c: str) -> str:
         return f"&H00{c[5:7]}{c[3:5]}{c[1:3]}".upper()
 
@@ -88,12 +88,13 @@ def ass(words: Words, width: int = 1080, height: int = 1920, *, color: str = "#F
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Karaoke,{font},{px},{paint(highlight_color)},{paint(color)},{outline_colour},{back_colour},-1,0,0,0,100,100,0,0,1,{max(1, px // 14)},0,"
         f"{ALIGN[position]},{margin_l},{margin_r},{margin_v},1", "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-        *map(event, words.cues())]) + "\n"
+        *map(event, words.cues(max_words=max_words))]) + "\n"
 
 
 def write(words: Words, folder: Path, name: str, width: int = 1080, height: int = 1920, **style) -> list[str]:
     folder.mkdir(parents=True, exist_ok=True)
-    for ext, text in (("srt", srt(words)), ("ass", ass(words, width, height, **style))):
+    max_words = style.pop("max_words_per_cue", None) or style.pop("max_words", None)
+    for ext, text in (("srt", srt(words, max_words=max_words)), ("ass", ass(words, width, height, max_words=max_words, **style))):
         (folder / f"{name}.{ext}").write_text(text, encoding="utf-8", newline="\n")
     return [f"{name}.srt", f"{name}.ass"]
 

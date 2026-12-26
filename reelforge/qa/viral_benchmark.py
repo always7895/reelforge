@@ -30,8 +30,8 @@ from reelforge.clip.faces import Box
 from reelforge.clip.faces import detector as face_detector_default
 from reelforge.media import _line, atomic_write_json, is_media, kill_tree, probe, run, tool
 from reelforge.post.master_assembler import MIN_CONTRAST, CardLayer, Timeline, captions
-from reelforge.qa import enforced_rules, hook_gate, structure_gate, visual_rhythm_gate, vqa_gate
-from reelforge.qa.stream_bus import CHUNK_SIZE, OVERLAP, iter_chunks
+from reelforge.qa import enforced_rules, structure_gate, vqa_gate
+from reelforge.qa.stream_bus import CHUNK_SIZE, OVERLAP, iter_chunks, run_gates_single_pass
 from reelforge.qa.structure_gate import FORECAST, detect_cuts
 from reelforge.qa.vqa_gate import SMALL
 
@@ -101,29 +101,51 @@ def _ensure_local_media(video_path: Path | str) -> Path:
     return p
 
 
-def _decode_local_gray(video: Path, width: int, height: int):
-    """Stream local gray frames via FFmpeg with explicit `-protocol_whitelist file,pipe`."""
+def _decode_local_stream(video: Path, width: int, height: int, *, gray: bool = True):
+    """Stream local frames via FFmpeg with explicit `-protocol_whitelist file,pipe` and stall/deadlock guard."""
+    import tempfile as _tf
+
+    from reelforge.media import _Limit, stall_s, total_s
+
+    pix = "gray" if gray else "bgr24"
+    ch = 1 if gray else 3
     cmd = [
         tool("ffmpeg"), "-v", "error", "-nostdin",
         "-protocol_whitelist", "file,pipe",
         "-i", str(video), "-map", "0:v:0",
         "-vf", f"scale={width}:{height}:flags=area",
-        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", pix, "-",
     ]
-    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    size = width * height
+    err_f = _tf.TemporaryFile()
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err_f)
+    size = width * height * ch
+    step = stall_s()
+    limit = _Limit(p, total_s())
     try:
-        while len(buf := p.stdout.read(size)) == size:
-            yield np.frombuffer(buf, np.uint8).reshape(height, width)
-        code = p.wait()
+        while True:
+            with limit.within(step):
+                buf = p.stdout.read(size)
+            if len(buf) != size:
+                break
+            yield np.frombuffer(buf, np.uint8).reshape((height, width) if gray else (height, width, 3))
+        with limit.within(step):
+            code = p.wait()
+        if cause := limit.cause():
+            raise RuntimeError(f"ffmpeg local decode stalled/timed out after {cause.timeout:g}s") from cause
         if code:
-            err = _line(p.stderr.read())
+            err_f.seek(0)
+            err = _line(err_f.read())
             raise RuntimeError(f"ffmpeg local decode failed: {err}")
     finally:
+        limit.cancel()
         p.stdout.close()
-        p.stderr.close()
         kill_tree(p)
         p.wait()
+        err_f.close()
+
+
+def _decode_local_gray(video: Path, width: int, height: int):
+    return _decode_local_stream(video, width, height, gray=True)
 
 
 def _audio_numeric_stats(video: Path) -> tuple[float | None, float | None, float | None]:
@@ -155,47 +177,22 @@ def _audio_numeric_stats(video: Path) -> tuple[float | None, float | None, float
     return lufs, peak, round(active, 3)
 
 
-def analyze_reference(video_path: Path | str) -> dict[str, Any]:
-    """Extract a pure numeric ReferenceBlueprint from a verified local video file."""
-    video = _ensure_local_media(video_path)
-    info = probe(video)
+def _build_blueprint_from_stats(
+    video: Path,
+    info: dict,
+    *,
+    counted: int,
+    cuts: list[int],
+    hook_diffs: list[float],
+    all_diffs: list[float],
+    bright_sum: float,
+    std_sum: float,
+    first_motion_s: float | None,
+    hook_n: int,
+) -> dict[str, Any]:
     num, den = map(int, info["fps"].split("/"))
     fps = num / den
-    total = info["frames"]
-    duration_s = round(total / fps, 3)
-    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
-
-    hook_n = min(total, max(2, round(3.0 * fps)))
-    hook_diffs: list[float] = []
-    all_diffs: list[float] = []
-    bright_sum = 0.0
-    std_sum = 0.0
-    prev: np.ndarray | None = None
-    first_motion_s: float | None = None
-    detected_cuts: set[int] = set()
-    counted = 0
-
-    for start_idx, block, tail_len, is_last in iter_chunks(_decode_local_gray(video, *size), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
-        for c in detect_cuts(block):
-            if c >= min(4, tail_len) and (c < len(block) - 4 or is_last):
-                detected_cuts.add(start_idx + c)
-        fresh = block[tail_len:]
-        base = start_idx + tail_len
-        for j, frame in enumerate(fresh):
-            idx = base + j
-            bright_sum += float(frame.mean())
-            std_sum += float(frame.std())
-            if prev is not None:
-                d = float(np.abs(frame.astype(np.int16) - prev).mean())
-                all_diffs.append(d)
-                if idx < hook_n:
-                    hook_diffs.append(d)
-                if first_motion_s is None and d > 0.8:
-                    first_motion_s = round((idx - 1) / fps, 3)
-            prev = frame
-            counted += 1
-
-    cuts = sorted(detected_cuts)
+    duration_s = round(info["frames"] / fps, 3)
     lengths_f = np.diff([0, *cuts, max(1, counted)])
     lengths_s = lengths_f / fps
     rhythm_cv = round(float(lengths_s.std() / lengths_s.mean()), 3) if len(lengths_s) > 1 and lengths_s.mean() > 0 else 0.0
@@ -204,7 +201,6 @@ def analyze_reference(video_path: Path | str) -> dict[str, Any]:
     opening_cuts = sum(c < hook_n for c in cuts)
     hook_mad = round(float(np.mean(hook_diffs)), 3) if hook_diffs else 0.0
 
-    # Long-form 45-90s visual switching rate window (cuts per minute inside [45s, 90s])
     win_45_90: float | None = None
     if duration_s >= 45.0:
         win_end = min(duration_s, 90.0)
@@ -247,12 +243,68 @@ def analyze_reference(video_path: Path | str) -> dict[str, Any]:
     return bp.model_dump(mode="json")
 
 
-def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
-    """Intersection-over-Union of two (x0, y0, x1, y1) boxes."""
+def analyze_reference(video_path: Path | str) -> dict[str, Any]:
+    """Extract a pure numeric ReferenceBlueprint from a verified local video file."""
+    video = _ensure_local_media(video_path)
+    info = probe(video)
+    num, den = map(int, info["fps"].split("/"))
+    fps = num / den
+    total = info["frames"]
+    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+
+    hook_n = min(total, max(2, round(3.0 * fps)))
+    hook_diffs: list[float] = []
+    all_diffs: list[float] = []
+    bright_sum = 0.0
+    std_sum = 0.0
+    prev: np.ndarray | None = None
+    first_motion_s: float | None = None
+    detected_cuts: set[int] = set()
+    counted = 0
+
+    for start_idx, block, tail_len, is_last in iter_chunks(_decode_local_gray(video, *size), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
+        for c in detect_cuts(block):
+            if c >= min(4, tail_len) and (c < len(block) - 4 or is_last):
+                detected_cuts.add(start_idx + c)
+        fresh = block[tail_len:]
+        base = start_idx + tail_len
+        for j, frame in enumerate(fresh):
+            idx = base + j
+            bright_sum += float(frame.mean())
+            std_sum += float(frame.std())
+            if prev is not None:
+                d = float(np.abs(frame.astype(np.int16) - prev).mean())
+                all_diffs.append(d)
+                if idx < hook_n:
+                    hook_diffs.append(d)
+                if first_motion_s is None and d > 0.8:
+                    first_motion_s = round((idx - 1) / fps, 3)
+            prev = frame
+            counted += 1
+
+    return _build_blueprint_from_stats(
+        video,
+        info,
+        counted=counted,
+        cuts=sorted(detected_cuts),
+        hook_diffs=hook_diffs,
+        all_diffs=all_diffs,
+        bright_sum=bright_sum,
+        std_sum=std_sum,
+        first_motion_s=first_motion_s,
+        hook_n=hook_n,
+    )
+
+
+def _box_intersection(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
     ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
     ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
-    iw, ih = max(0, ix1 - ix0), max(0, iy1 - iy0)
-    inter = iw * ih
+    return max(0, ix1 - ix0) * max(0, iy1 - iy0)
+
+
+def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    """Intersection-over-Union of two (x0, y0, x1, y1) boxes."""
+    inter = _box_intersection(a, b)
     if inter <= 0:
         return 0.0
     area_a = max(0, a[2] - a[0]) * max(0, a[3] - a[1])
@@ -261,16 +313,23 @@ def box_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float
     return inter / union if union > 0 else 0.0
 
 
+def face_occlusion_ratio(face_box: tuple[int, int, int, int], card_box: tuple[int, int, int, int]) -> float:
+    """Fraction of `face_box` area covered by `card_box` (catches 100% covered faces even under huge cards)."""
+    area_f = max(0, face_box[2] - face_box[0]) * max(0, face_box[3] - face_box[1])
+    return _box_intersection(face_box, card_box) / area_f if area_f > 0 else 0.0
+
+
 def detect_face_card_occlusion(
     video_path: Path,
     tl: Timeline,
     *,
     face_detector: Callable[[np.ndarray], list[Box]] | None = None,
     iou_threshold: float = 0.05,
+    face_coverage_threshold: float = 0.15,
     max_samples_per_card: int = 5,
     font: str | None = None,
 ) -> dict[str, Any]:
-    """Detect whether timeline cards overlap detected faces (IoU > 0.05) and suggest safe vertical placement."""
+    """Detect whether foreground (`layer='top'`) timeline cards overlap detected faces and suggest safe placement."""
     detector = face_detector or face_detector_default()
     if detector is None:
         return {"status": "SKIP", "detail": "Face detector (YuNet ONNX / Haar) unavailable", "collisions": [], "advice": ""}
@@ -279,9 +338,13 @@ def detect_face_card_occlusion(
 
     from reelforge.media import decode
 
-    # Build card boxes (actual drawn text line bounding box inside CardLayer.box)
+    # Build card boxes for foreground (layer='top') cards only; behind_subject renders behind the subject's head.
     card_specs = []
     for card in tl.cards:
+        if card.layer == "behind_subject":
+            continue
+        if card.mode == "karaoke" and (not card.words or not card.words.is_file()):
+            continue
         for part, words in captions(card, tl.fps):
             layer = CardLayer(part, tl, font, words)
             if layer.lines:
@@ -300,7 +363,7 @@ def detect_face_card_occlusion(
 
     wanted = sorted({i for *_, s in card_specs for i in s})
     if not wanted:
-        return {"status": "PASS", "detail": "no active card frames", "collisions": [], "advice": ""}
+        return {"status": "PASS", "detail": "no active foreground card frames", "collisions": [], "advice": ""}
 
     # Decode frames streaming, evaluating only sampled frames
     scale = min(1.0, 640 / max(tl.width, tl.height))
@@ -322,7 +385,8 @@ def detect_face_card_occlusion(
                 continue
             for fbox in faces_full:
                 iou = box_iou(fbox, cbox)
-                if iou > iou_threshold:
+                fcov = face_occlusion_ratio(fbox, cbox)
+                if iou > iou_threshold or fcov > face_coverage_threshold:
                     face_cy = (fbox[1] + fbox[3]) / 2.0
                     suggest = "bottom" if face_cy < tl.height * 0.5 else "top"
                     collisions.append({
@@ -330,16 +394,20 @@ def detect_face_card_occlusion(
                         "card": shown[:40],
                         "position": part.position,
                         "iou": round(iou, 4),
+                        "face_coverage": round(fcov, 4),
                         "face_box": list(fbox),
                         "card_box": list(cbox),
                         "suggested_position": suggest,
                     })
 
     if collisions:
-        worst = max(collisions, key=lambda x: x["iou"])
+        worst = max(collisions, key=lambda x: (x["face_coverage"], x["iou"]))
         return {
             "status": "FAIL",
-            "detail": f"FACE_CARD_OCCLUSION: {len(collisions)} hit(s), worst IoU={worst['iou']:.3f} on {worst['card']!r} at frame {worst['frame']}",
+            "detail": (
+                f"FACE_CARD_OCCLUSION: {len(collisions)} hit(s), worst face_cov={worst['face_coverage']:.2f} "
+                f"(IoU={worst['iou']:.3f}) on {worst['card']!r} at frame {worst['frame']}"
+            ),
             "collisions": collisions[:20],
             "advice": f"Move card {worst['card']!r} from {worst['position']!r} to {worst['suggested_position']!r} to avoid face overlap",
         }
@@ -381,7 +449,38 @@ def evaluate_alignment(
         raise ValueError(f"unknown track {track!r}; choose {', '.join(TRACK_TARGETS)}")
     video = _ensure_local_media(video_path)
     tl = Timeline.model_validate_json(Path(timeline_path).read_bytes()) if timeline_path else None
-    ref = analyze_reference(video)
+
+    # Single-pass local decode feeding blueprint, vqa, flash, structure, hook, and visual_rhythm in ONE FFmpeg spawn
+    info = probe(video)
+    num, den = map(int, info["fps"].split("/"))
+    fps_f = num / den
+    fps_int = max(1, round(fps_f))
+    duration_est = info["frames"] / fps_f
+    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+    struct_pol = structure_gate.StructurePolicy(min_shots=1 if duration_est < 6.0 else 3)
+    w_path = Path(words_path) if words_path else (next((c.words for c in tl.cards if c.words), None) if tl else None)
+    preset = "documentary" if track == "long_doc" or duration_est >= 60.0 else "viral_short"
+    sp_out = run_gates_single_pass(
+        video,
+        vqa_t=vqa_gate.Thresholds(width=info["width"], height=info["height"], fps=fps_int),
+        struct_p=struct_pol,
+        rhythm_preset=preset,
+        timeline=tl,
+        words=w_path,
+        need_vqa=True,
+        need_structure=True,
+        need_hook=True,
+        need_rhythm=True,
+        need_blueprint=True,
+        frame_iter=_decode_local_stream(video, *size, gray=False),
+        info=info,
+    )
+    bp_v = sp_out["bus"]["blueprint_video"]
+    ref = _build_blueprint_from_stats(video, info, **bp_v)
+    vqa_res = sp_out["vqa"]
+    struct_res = sp_out["structure"]
+    hook_res = sp_out["hook"]
+    rhythm_res = sp_out["rhythm"]
 
     # Targets from track defaults, optionally narrowed/replaced by blueprint or calibrated targets
     targets = dict(TRACK_TARGETS[track])
@@ -390,18 +489,6 @@ def evaluate_alignment(
             if isinstance(blueprint.get(k), (int, float)):
                 v = float(blueprint[k])
                 targets[k] = (round(v * 0.6, 3), round(v * 1.5, 3))
-
-    # Run core technical, flash, structure, hook, rhythm gates
-    info = probe(video)
-    num, den = map(int, info["fps"].split("/"))
-    fps_int = max(1, round(num / den))
-    vqa_res = vqa_gate.run_gate(video, vqa_gate.Thresholds(width=info["width"], height=info["height"], fps=fps_int), timeline=tl)
-    struct_pol = structure_gate.StructurePolicy(min_shots=1 if ref["duration_s"] < 6.0 else 3)
-    struct_res = structure_gate.run_gate(video, struct_pol, timeline=tl)
-    w_path = Path(words_path) if words_path else (next((c.words for c in tl.cards if c.words), None) if tl else None)
-    hook_res = hook_gate.run_gate(video, tl, w_path)
-    preset = "documentary" if track == "long_doc" or ref["duration_s"] >= 60.0 else "viral_short"
-    rhythm_res = visual_rhythm_gate.check_video(video, timeline_path=Path(timeline_path) if timeline_path else None, preset=preset)
 
     # Assemble 12 explainable gates
     gates: list[dict[str, Any]] = []
@@ -560,6 +647,7 @@ def calibrate(
                 by_key[str(key).casefold()] = v
 
     matched: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    seen_videos: set[str] = set()
     for p in sorted(rdir.glob("*.json")):
         try:
             rep = json.loads(p.read_text(encoding="utf-8"))
@@ -581,6 +669,10 @@ def calibrate(
         stat = next((by_key[str(c).casefold()] for c in candidates if c and str(c).casefold() in by_key), None)
         if not stat or (stat.get("views") or 0) < min_views:
             continue
+        canon_key = str(stat.get("id") or stat.get("title") or bp.get("source_name") or p.stem).casefold()
+        if canon_key in seen_videos:
+            continue
+        seen_videos.add(canon_key)
         matched.append((bp, stat))
 
     n = len(matched)
@@ -592,15 +684,24 @@ def calibrate(
             "required_samples": min_samples,
             "min_views": min_views,
             "targets": None,
-            "note": f"Need at least {min_samples} videos with >= {min_views} views each; found {n}. Keeping editorial defaults.",
+            "note": f"Need at least {min_samples} distinct videos with >= {min_views} views each; found {n}. Keeping editorial defaults.",
             "forecast": dict(FORECAST),
         }
 
-    # Rank by measured engagement score (retention_3s / average_viewed / completion, fallback to log views)
-    scores = []
-    for _, st in matched:
-        parts = [float(st[k]) for k in ("retention_3s", "average_viewed", "completion") if st.get(k) is not None]
-        scores.append(float(np.mean(parts)) if parts else float(np.log1p(st["views"])))
+    # Rank on a strictly comparable scale: never mix [0..1] retention against unscaled log1p(views) ~ 7..15
+    ret_lists = [
+        [float(st[k]) for k in ("retention_3s", "average_viewed", "completion") if st.get(k) is not None]
+        for _, st in matched
+    ]
+    if all(ret_lists):
+        scores = [float(np.mean(parts)) for parts in ret_lists]
+    else:
+        log_views = [float(np.log1p(max(0.0, float(st.get("views") or 0)))) for _, st in matched]
+        max_lv = max(max(log_views), 1.0)
+        scores = [
+            (0.6 * float(np.mean(parts)) + 0.4 * (lv / max_lv)) if parts else (0.4 * (lv / max_lv))
+            for parts, lv in zip(ret_lists, log_views)
+        ]
     order = np.argsort(scores)[::-1]
     top_k = max(5, int(np.ceil(n * 0.4)))
     top_bps = [matched[int(i)][0] for i in order[:top_k]]

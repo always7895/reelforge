@@ -24,7 +24,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from reelforge.audio.words import Words, estimate_words, speech_seconds
+from reelforge.audio.words import Word, Words, estimate_words, speech_seconds
+from reelforge.backends.base import BackendError
+from reelforge.backends.registry import local_gpu_disabled
 from reelforge.media import atomic_write_json, audio_seconds, is_media, probe, run, tool
 from reelforge.net_guard import build_safe_opener, is_local
 from reelforge.post import audio_master, subtitles
@@ -124,6 +126,28 @@ def estimate_target_seconds(text: str, target_lang: str, dub_wav: Path | None = 
     return round(speech_seconds(text, speed=pace), 4)
 
 
+def _normalize_segment_order(segments: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Sort cues by start_s and clamp minor overlaps (common in real SRT files) so Words monotonic validation never crashes."""
+    ordered = sorted(segments, key=lambda s: (float(s["start_s"]), float(s["end_s"])))
+    out: list[dict[str, Any]] = []
+    warns: list[dict[str, Any]] = []
+    prev_end = 0.0
+    for seg in ordered:
+        s0, e0 = float(seg["start_s"]), float(seg["end_s"])
+        if s0 < prev_end:
+            warns.append({
+                "segment_id": seg["id"],
+                "code": "OVERLAP_CLAMPED",
+                "advice": f"Clamped overlapping cue start {s0:.4f}s -> {prev_end:.4f}s to preserve monotonic Words order.",
+            })
+            s0 = prev_end
+            if e0 <= s0 + 1e-4:
+                e0 = round(s0 + 0.05, 4)
+        out.append({**seg, "start_s": round(s0, 4), "end_s": round(e0, 4)})
+        prev_end = round(e0, 4)
+    return out, warns
+
+
 def _translate_via_openai_compat(
     segments: list[dict[str, Any]],
     target_lang: str,
@@ -137,6 +161,11 @@ def _translate_via_openai_compat(
     url = base_url.strip().rstrip("/")
     if not url:
         raise ValueError("translation base_url is required for online mode")
+    if is_local(url) and local_gpu_disabled():
+        raise BackendError(
+            "local translation endpoint blocked while local GPU is disabled "
+            "(--no-local-gpu / REELFORGE_DISABLE_LOCAL_GPU=1)"
+        )
     if not is_local(url) and not url.startswith("https://"):
         raise ValueError("remote translation endpoint must use https")
     endpoint = url if url.endswith("/chat/completions") else f"{url}/chat/completions"
@@ -288,7 +317,8 @@ def localize(
     lang = target_lang.strip()
     if not lang or not re.fullmatch(r"[A-Za-z0-9_-]{2,16}", lang):
         raise ValueError(f"invalid target_lang: {target_lang!r}")
-    segments = load_source_segments(source_path)
+    raw_segments = load_source_segments(source_path)
+    segments, overlap_warnings = _normalize_segment_order(raw_segments)
     translated_texts, mode = _resolve_translations(
         segments,
         lang,
@@ -303,8 +333,8 @@ def localize(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     plan_rows: list[dict[str, Any]] = []
-    all_words = []
-    warnings: list[dict[str, Any]] = []
+    all_words: list[Word] = []
+    warnings: list[dict[str, Any]] = list(overlap_warnings)
 
     for seg, tr_text in zip(segments, translated_texts):
         start_s = float(seg["start_s"])
@@ -335,7 +365,21 @@ def localize(
         seg_id = re.sub(r"[^A-Za-z0-9_-]", "_", seg["id"])[:64] or "seg"
         if not seg_id[0].isalnum():
             seg_id = "s" + seg_id
-        all_words.extend(estimate_words(tr_text, seg_id, start_s, end_s))
+        prev_word_end = all_words[-1].end_s if all_words else 0.0
+        w_start = max(start_s, prev_word_end)
+        w_end = max(end_s, round(w_start + 1e-4, 4))
+        try:
+            seg_words = estimate_words(tr_text, seg_id, w_start, w_end)
+        except ValueError:
+            # Ultra-short slot (< 1e-4s per word): collapse cleanly into one bounded cue word + warning
+            seg_words = [Word(word=tr_text.strip(), start_s=round(w_start, 4), end_s=round(max(w_end, w_start + 1e-4), 4), segment_id=seg_id, line_idx=0)]
+            seg_warnings.append("SHORT_SLOT_COLLAPSED")
+            warnings.append({
+                "segment_id": seg["id"],
+                "code": "SHORT_SLOT_COLLAPSED",
+                "advice": f"Slot {slot_s:.4f}s too short for per-word timing; collapsed to single cue word.",
+            })
+        all_words.extend(seg_words)
         plan_rows.append({
             "id": seg["id"],
             "start_s": start_s,
@@ -365,11 +409,13 @@ def localize(
         d_dur = audio_seconds(d_p)
         overall_raw = d_dur / max(v_dur, 1e-4)
         if overall_raw > ATEMPO_MAX:
+            clipped_tail_s = round(max(0.0, d_dur / ATEMPO_MAX - v_dur), 3)
             warnings.append({
                 "segment_id": "__dub__",
                 "code": "DURATION_OVERFLOW_WARN",
                 "raw_tempo": round(overall_raw, 4),
-                "advice": f"Dub WAV ({d_dur:.2f}s) exceeds {ATEMPO_MAX}x of video ({v_dur:.2f}s); clamped to {ATEMPO_MAX}x.",
+                "clipped_tail_s": clipped_tail_s,
+                "advice": f"Dub WAV ({d_dur:.2f}s) exceeds {ATEMPO_MAX}x of video ({v_dur:.2f}s); clamped to {ATEMPO_MAX}x (~{clipped_tail_s:.2f}s tail trimmed).",
             })
         remix_info = _remix_localized_video(
             v_p,

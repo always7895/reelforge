@@ -13,14 +13,14 @@ import json
 import sys
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
-from itertools import islice
 from pathlib import Path
 
 import numpy as np
 
 from reelforge.audio.words import Word, Words
 from reelforge.media import atomic_write_json, decode, probe, run, tool
-from reelforge.qa.structure_gate import FORECAST, detect_cuts
+from reelforge.qa.stream_bus import stream_cuts
+from reelforge.qa.structure_gate import FORECAST
 
 BIN_S = 0.5      # one score per half second
 RATE = 8000
@@ -33,17 +33,9 @@ KEYWORDS = ("secret", "mistake", "never", "why", "how", "first", "best", "worst"
 
 
 def shot_changes(video, info: dict) -> list[int]:
-    """detect_cuts() for films of any length: small pictures, in overlapping blocks."""
+    """detect_cuts() for films of any length: small pictures, via exact peek-ahead stream_cuts."""
     size = (80, 144) if info["width"] <= info["height"] else (144, 80)
-    frames, tail, at, out = decode(video, *size, gray=True), [], 0, set()
-    while block := list(islice(frames, 1024)):
-        both = np.stack([*tail, *block])
-        first = at - len(tail)
-        # the last frames of a block have no neighbours yet; the next block judges them
-        out |= {first + c for c in detect_cuts(both) if c >= min(4, len(tail)) and (c < len(both) - 4 or len(block) < 1024)}
-        at += len(block)
-        tail = list(both[-8:])
-    return sorted(out)
+    return stream_cuts(decode(video, *size, gray=True))
 
 
 def loudness_curve(video, bins: int) -> np.ndarray:
@@ -87,13 +79,21 @@ def keyword_times(words: tuple[Word, ...], keywords: Iterable[str]) -> list[tupl
 
 def _word_boundaries(words: tuple[Word, ...], total_s: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """3-tier word-safe boundaries: (tier1 sentence/seg + pause>=0.15s, tier2 pause>=0.12s, tier3 all word gaps)."""
-    t1, t2, t3 = {0.0, total_s}, {0.0, total_s}, {0.0, total_s}
     starts = [w.start_s for w in words]
     ends = [w.end_s for w in words]
+    safe_ends = {e for e in (0.0, total_s) if not _inside_word(e, starts, ends)}
+    t1, t2, t3 = set(safe_ends), set(safe_ends), set(safe_ends)
     if words:
         for edge in (max(0.0, words[0].start_s), min(total_s, words[-1].end_s)):
             if not _inside_word(edge, starts, ends):
                 t3.add(edge)
+        # If the final word crosses total_s, expose its start_s across all tiers so clips end before it rather than splitting it.
+        if _inside_word(total_s, starts, ends):
+            idx_last = bisect_right(starts, total_s) - 1
+            if idx_last >= 0 and 0.0 <= starts[idx_last] < total_s:
+                t1.add(starts[idx_last])
+                t2.add(starts[idx_last])
+                t3.add(starts[idx_last])
     for a, b in zip(words, words[1:]):
         mid = min(total_s, max(0.0, (a.end_s + b.start_s) / 2))
         if _inside_word(mid, starts, ends):
@@ -117,18 +117,29 @@ def _inside_word(t: float, starts: list[float], ends: list[float]) -> bool:
 def edges(cuts_s: list[float], db: np.ndarray | None, words: tuple[Word, ...], total_s: float) -> np.ndarray:
     """Where a clip may begin or end: pauses of the speech and shot changes outside of words, or, without words, shot changes and quiet moments."""
     if words:
-        out = [(a.end_s + b.start_s) / 2 for a, b in zip(words, words[1:]) if b.start_s - a.end_s >= PAUSE_S or (a.segment_id, a.line_idx) != (b.segment_id, b.line_idx)]
         starts = [w.start_s for w in words]
         ends = [w.end_s for w in words]
+        out = [
+            (a.end_s + b.start_s) / 2
+            for a, b in zip(words, words[1:])
+            if (b.start_s - a.end_s >= PAUSE_S or (a.segment_id, a.line_idx) != (b.segment_id, b.line_idx))
+            and not _inside_word((a.end_s + b.start_s) / 2, starts, ends)
+        ]
         for c in cuts_s:
             if not _inside_word(c, starts, ends):
                 out.append(c)
+        bounds = [e for e in (0.0, total_s) if not _inside_word(e, starts, ends)]
+        if _inside_word(total_s, starts, ends):
+            idx_last = bisect_right(starts, total_s) - 1
+            if idx_last >= 0 and 0.0 <= starts[idx_last] < total_s:
+                bounds.append(starts[idx_last])
+        return np.array(sorted({*bounds, *(t for t in out if 0 < t < total_s)}))
     else:
         out = list(cuts_s)
         if db is not None:
             low = np.median(db) - 6
             out += [(i + 0.5) * BIN_S for i in range(1, len(db) - 1) if db[i] < low and db[i] <= min(db[i - 1], db[i + 1])]
-    return np.array(sorted({0.0, total_s, *(t for t in out if 0 < t < total_s)}))
+        return np.array(sorted({0.0, total_s, *(t for t in out if 0 < t < total_s)}))
 
 
 def _nearest(marks: np.ndarray, t: float) -> float:

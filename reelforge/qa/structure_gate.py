@@ -253,16 +253,17 @@ def behind_subject_audit(tl: Timeline, font: str | None = None) -> list[dict]:
 
 
 # ---------- text ----------
-def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, float | None]:
-    """Lowest contrast per layer (top, center, bottom), measured on the finished film. None: layer not used.
-
-    The card spec gives the glyph shapes; both colours are read from the film, so a card that was never drawn fails too.
-    For layer='behind_subject', contrast is measured on ALL visible glyph windows (`alpha_fg < 0.35`, closing the
-    `[0.10, 0.35)` translucent dead zone) across settled frames that have visible glyphs.
-    A film with karaoke cards adds karaoke_text and karaoke_highlight: the lowest contrast of each of the two text colours, and with
-    word_motion pop karaoke_pop: the lowest of the frames in which a word is larger."""
+def _text_contrast_and_behind(
+    video,
+    tl: Timeline,
+    font: str | None = None,
+    *,
+    collect_behind: bool = False,
+    verify_mattes: bool = True,
+) -> tuple[dict[str, float | None], list[dict]]:
+    """Single-pass video + matte measurement returning (contrast_dict, behind_subject_audit_list)."""
     out: dict[str, float | None] = {"top": None, "center": None, "bottom": None}
-    if any(c.layer == "behind_subject" for c in tl.cards):
+    if verify_mattes and any(c.layer == "behind_subject" for c in tl.cards):
         if matte_errs := _verify_matte_sources(tl):
             raise ValueError("; ".join(matte_errs))
 
@@ -272,7 +273,7 @@ def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, flo
 
     entries = [x for c in tl.cards for x in captions(c, tl.fps)]
     if not entries:
-        return out
+        return out, []
     min_settled = min(c.settled for c, _ in entries)
     max_last = max(c.last for c, _ in entries)
     has_behind = any(c.layer == "behind_subject" for c, _ in entries)
@@ -281,15 +282,19 @@ def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, flo
     for idx, (card, _) in enumerate(entries):
         starts.setdefault(card.settled, []).append(idx)
 
-    # Active card state maintained across ONE single linear FFmpeg decode pass (10x-15x faster, bit-exact)
+    # Active card state maintained across ONE single linear FFmpeg decode pass (video + matte merged)
     active: dict[int, dict] = {}
     lows_all: list[dict[str, float]] = [{"text": np.inf, "highlight": np.inf, "pop": np.inf, "keyword": np.inf} for _ in entries]
     measured_behind: list[bool] = [c.layer != "behind_subject" for c, _ in entries]
+    behind_tot: dict[int, list[float]] = {idx: [] for idx, (c, _) in enumerate(entries) if collect_behind and c.layer == "behind_subject"}
+    behind_lines: dict[int, list[list[float]]] = {idx: [] for idx in behind_tot}
+    behind_meta: dict[int, tuple[str, str]] = {}
     k3 = np.ones((3, 3), np.uint8)
     k5 = np.ones((5, 5), np.uint8)
     matte_iter = _matte_frames(tl, min_settled, max_last) if has_behind else None
 
     for i, f in enumerate(decode(video, tl.width, tl.height, start=min_settled, count=max_last - min_settled + 1), min_settled):
+        mf = None
         vis_all = None
         if matte_iter is not None:
             _, mf = next(matte_iter)
@@ -297,6 +302,8 @@ def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, flo
         for idx in starts.get(i, ()):
             card, words = entries[idx]
             layer = CardLayer(card, tl, font, words)
+            if idx in behind_tot:
+                behind_meta[idx] = (layer.shown, card.position)
             has_custom_groups = any(g != "text" for g in layer.word_groups)
             group_masks_full: dict[str, np.ndarray] | None = None
             if has_custom_groups:
@@ -318,6 +325,14 @@ def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, flo
             is_behind = st["is_behind"]
             group_masks_full = st["group_masks_full"]
             lows = lows_all[idx]
+            if idx in behind_tot:
+                if mf is None:
+                    behind_tot[idx].append(0.0)
+                    behind_lines[idx].append([0.0] * max(1, len(layer.lines)))
+                else:
+                    tv, lvs = layer.measure_behind_visibility(mf, i)
+                    behind_tot[idx].append(tv)
+                    behind_lines[idx].append(lvs)
             rim = layer.rim
             m = layer.mask_at(i)
             lit = np.zeros(m.text.shape, bool)
@@ -427,47 +442,74 @@ def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, flo
             for k, low in lows.items():
                 if np.isfinite(low):  # a caption can be shorter than a frame of either colour
                     note(f"karaoke_{k}", low)
-    return out
+
+    behind_res: list[dict] = []
+    for idx in sorted(behind_tot):
+        tot_vis = behind_tot[idx]
+        line_vis = behind_lines[idx]
+        total_p10 = float(np.percentile(tot_vis, 10)) if tot_vis else 0.0
+        per_line_series = list(zip(*line_vis)) if line_vis else []
+        min_line_p10 = min((float(np.percentile(s, 10)) for s in per_line_series), default=total_p10)
+        shown, pos = behind_meta.get(idx, (entries[idx][0].text, entries[idx][0].position))
+        behind_res.append({
+            "text": shown,
+            "position": pos,
+            "visible_p10": round(total_p10, 3),
+            "line_visible_p10": round(min_line_p10, 3),
+            "ok": total_p10 >= BEHIND_SUBJECT_MIN_VISIBLE and min_line_p10 >= BEHIND_SUBJECT_MIN_LINE_VISIBLE,
+        })
+    return out, behind_res
+
+
+def text_contrast(video, tl: Timeline, font: str | None = None) -> dict[str, float | None]:
+    """Lowest contrast per layer (top, center, bottom), measured on the finished film. None: layer not used."""
+    return _text_contrast_and_behind(video, tl, font, collect_behind=False)[0]
 
 
 # ---------- gate ----------
-def run_gate(video, policy: StructurePolicy | None = None, timeline: Timeline | None = None, font: str | None = None) -> dict:
+def run_gate(video, policy: StructurePolicy | None = None, timeline: Timeline | None = None, font: str | None = None, *, _bus: dict | None = None) -> dict:
     """PASS, FAIL or INCOMPLETE. INCOMPLETE: nothing failed, but the listed checks could not be measured."""
-    p, info = policy or StructurePolicy(), probe(video)
+    p, info = policy or StructurePolicy(), (_bus["info"] if _bus and "info" in _bus else probe(video))
     num, den = map(int, info["fps"].split("/"))
     fps, total = num / den, info["frames"]
     if timeline and (timeline.total_frames, timeline.width, timeline.height, timeline.fps) != (total, info["width"], info["height"], fps):
         raise ValueError("the timeline does not describe this video")
-    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
-    aw, ah = size
-    crop_y = active_crop_bounds(aw, ah, timeline)
     hook_n = min(total, round(p.hook_s * fps))
-    hook_diffs: list[float] = [0.0]
-    prev_hook: np.ndarray | None = None
-    card_boxes = build_card_masks(timeline, aw, ah, crop_y=crop_y, font=font) if timeline is not None else None
-    static_tr = StaticRunTracker(round(p.max_static_s * fps), p.static_mad, card_boxes=card_boxes)
-    detected_cuts: set[int] = set()
-    need_cuts = timeline is None
-    for start_idx, block, tail_len, is_last in iter_chunks(decode(video, *size, gray=True), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
-        if need_cuts:
-            for c in detect_cuts(block):
-                if c >= min(4, tail_len) and (c < len(block) - 4 or is_last):
-                    detected_cuts.add(start_idx + c)
-        fresh = block[tail_len:]
-        if crop_y is not None:
-            cy0, cy1 = crop_y
-            fresh = fresh[:, cy0:cy1]
-        base = start_idx + tail_len
-        for j, frame in enumerate(fresh):
-            idx = base + j
-            if idx < hook_n:
-                if prev_hook is not None:
-                    cm = card_mask_for_frames(card_boxes, frame.shape, idx, idx - 1) if card_boxes is not None else None
-                    _, eff = sparse_active_motion(frame, prev_hook, mad_thresh=p.motion_mad, card_mask=cm)
-                    hook_diffs.append(eff)
-                prev_hook = frame
-            static_tr.push(frame)
-    cuts = [c.first for c in timeline.cuts[1:]] if timeline else sorted(detected_cuts)
+    if _bus is not None and "struct_hook_diffs" in _bus and "struct_static_runs" in _bus:
+        hook_diffs = list(_bus["struct_hook_diffs"])
+        raw_static = _bus["struct_static_runs"]
+        cuts = [c.first for c in timeline.cuts[1:]] if timeline else list(_bus["detected_cuts"])
+    else:
+        size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+        aw, ah = size
+        crop_y = active_crop_bounds(aw, ah, timeline)
+        hook_diffs = [0.0]
+        prev_hook: np.ndarray | None = None
+        card_boxes = build_card_masks(timeline, aw, ah, crop_y=crop_y, font=font) if timeline is not None else None
+        static_tr = StaticRunTracker(round(p.max_static_s * fps), p.static_mad, card_boxes=card_boxes)
+        detected_cuts: set[int] = set()
+        need_cuts = timeline is None
+        for start_idx, block, tail_len, is_last in iter_chunks(decode(video, *size, gray=True), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
+            if need_cuts:
+                for c in detect_cuts(block):
+                    if c >= min(4, tail_len) and (c < len(block) - 4 or is_last):
+                        detected_cuts.add(start_idx + c)
+            fresh = block[tail_len:]
+            if crop_y is not None:
+                cy0, cy1 = crop_y
+                fresh = fresh[:, cy0:cy1]
+            base = start_idx + tail_len
+            for j, frame in enumerate(fresh):
+                idx = base + j
+                if idx < hook_n:
+                    if prev_hook is not None:
+                        cm = card_mask_for_frames(card_boxes, frame.shape, idx, idx - 1) if card_boxes is not None else None
+                        _, eff = sparse_active_motion(frame, prev_hook, mad_thresh=p.motion_mad, card_mask=cm)
+                        hook_diffs.append(eff)
+                    prev_hook = frame
+                static_tr.push(frame)
+        cuts = [c.first for c in timeline.cuts[1:]] if timeline else sorted(detected_cuts)
+        raw_static = static_tr.finish()
     if timeline and any(getattr(c, "cadence", 1) > 1 for c in timeline.cuts if c.first < hook_n):
         cadence_seq = [1] * hook_n
         for c in timeline.cuts:
@@ -479,7 +521,7 @@ def run_gate(video, policy: StructurePolicy | None = None, timeline: Timeline | 
         h = hook(np.asarray(hook_diffs, dtype=np.float64), cuts, fps, p, cadence=cadence_seq)
     else:
         h = hook(np.asarray(hook_diffs, dtype=np.float64), cuts, fps, p)
-    static, held = split_by_camera(static_tr.finish(), locked_spans(timeline), round(p.max_static_s * fps))
+    static, held = split_by_camera(raw_static, locked_spans(timeline), round(p.max_static_s * fps))
     r = {"video": Path(video).name, "frames": total, "fps": fps, "cut_source": "timeline" if timeline else "detected", "hook": h,
          "static": static, "rhythm": rhythm(cuts, total, fps)}
     fails, unmeasured = [], []
@@ -509,10 +551,9 @@ def run_gate(video, policy: StructurePolicy | None = None, timeline: Timeline | 
         if matte_errs:
             fails += matte_errs
         else:
-            r["contrast"] = text_contrast(video, timeline, font)
+            r["contrast"], bs = _text_contrast_and_behind(video, timeline, font, collect_behind=has_behind, verify_mattes=False)
             fails += [f"contrast: {k.replace('_', ' ')} layer {v}, minimum {MIN_CONTRAST}" for k, v in r["contrast"].items() if v is not None and v < MIN_CONTRAST]
             if has_behind:
-                bs = behind_subject_audit(timeline, font)
                 r["behind_subject"] = bs
                 for item in bs:
                     if item["visible_p10"] < BEHIND_SUBJECT_MIN_VISIBLE:
