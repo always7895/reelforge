@@ -10,7 +10,7 @@ from collections.abc import Sequence
 import numpy as np
 
 from reelforge.clip import beatsync
-from reelforge.media import decode, probe
+from reelforge.media import AudioDurationMismatchError, Encoder, audio_seconds, decode, probe
 from reelforge.pipeline.timing import ShotTime
 from reelforge.post.master_assembler import Cut, Timeline
 from reelforge.qa.vqa_gate import SMALL
@@ -92,6 +92,8 @@ def trim_dead_edges(
     max_trim = max(0, round(max_trim_s * tl.fps))
     voice_frames = [(int(a * tl.fps), int(b * tl.fps)) for a, b in voice_spans]
     new_cuts: list[Cut] = []
+    # Piecewise frame map entries: (old_first, old_last, keep_start, keep_end, new_first, new_last)
+    cut_map: list[tuple[int, int, int, int, int, int]] = []
     report: list[dict] = []
     at = 0
     for k, c in enumerate(tl.cuts):
@@ -99,6 +101,7 @@ def trim_dead_edges(
         if c.camera == "locked":
             nc = c.model_copy(update={"first": at, "last": at + c.frames - 1})
             new_cuts.append(nc)
+            cut_map.append((c.first, c.last, c.first, c.last, at, at + c.frames - 1))
             report.append({"id": c.id, "skipped": "camera=locked", "trimmed_head": 0, "trimmed_tail": 0})
             at += c.frames
             continue
@@ -124,18 +127,86 @@ def trim_dead_edges(
             keep = c.frames - trail
         nc = c.model_copy(update={"first": at, "last": at + keep - 1, "trim": c.trim + lead})
         new_cuts.append(nc)
+        cut_map.append((c.first, c.last, c.first + lead, c.first + lead + keep - 1, at, at + keep - 1))
         report.append({"id": c.id, "skipped": "", "trimmed_head": lead, "trimmed_tail": trail})
         at += keep
-    # Clamp cards safely to the new total_frames if any card extended to the old end
+
+    # Guard fixed-length audio against desync when trimming shortens total_frames (V6-CE-10)
+    if at != tl.total_frames and tl.audio is not None and not tl.audio_loop:
+        aud_s = audio_seconds(tl.audio) if tl.audio.is_file() else tl.total_frames / tl.fps
+        new_s = at / tl.fps
+        if abs(aud_s - new_s) > Encoder.AUDIO_TOLERANCE_S:
+            raise AudioDurationMismatchError(
+                f"trim_dead_edges shortened timeline to {new_s:.2f} s but fixed audio lasts {aud_s:.2f} s "
+                "(re-render audio, pass voice_spans, or set audio_loop=True)"
+            )
+
+    def _map_frame(old_f: int) -> int:
+        for o0, o1, ks, ke, n0, n1 in cut_map:
+            if o0 <= old_f <= o1:
+                if old_f <= ks:
+                    return n0
+                if old_f >= ke:
+                    return n1
+                return n0 + (old_f - ks)
+        return max(0, min(at - 1, old_f))
+
+    def _map_time(old_s: float) -> float:
+        f_pos = old_s * tl.fps
+        for o0, o1, ks, ke, n0, n1 in cut_map:
+            if o0 <= f_pos <= o1 + 1:
+                if f_pos <= ks:
+                    return n0 / tl.fps
+                if f_pos >= ke + 1:
+                    return (n1 + 1) / tl.fps
+                return (n0 + (f_pos - ks)) / tl.fps
+        return max(0.0, min(at / tl.fps, old_s))
+
+    # Synchronously shift cards along the cut map while keeping settled bounds and non-overlap per position
     cards = []
+    prev_last_by_pos: dict[str, int] = {}
     for card in tl.cards:
-        if card.first >= at:
+        nf = _map_frame(card.first)
+        nl = _map_frame(card.last)
+        if card.position in prev_last_by_pos:
+            nf = max(nf, prev_last_by_pos[card.position] + 1)
+        if nf >= at or nl < nf:
             continue
-        last = min(card.last, at - 1)
-        if card.settled <= last:
-            cards.append(card.model_copy(update={"last": last}))
-    chapters = tuple(ch for ch in tl.chapters if ch.start_s < at / tl.fps)
-    out_tl = tl.model_copy(update={"cuts": tuple(new_cuts), "cards": tuple(cards), "chapters": chapters, "total_frames": at})
+        motion_span = card.settled - card.first
+        if nf + motion_span <= nl:
+            cards.append(card.model_copy(update={"first": nf, "last": nl}))
+            prev_last_by_pos[card.position] = nl
+
+    # Synchronously shift chapters along the cut map while keeping strict ordering & duration bounds
+    new_total_s = at / tl.fps
+    chapters_out = []
+    prev_start_s = -1.0
+    prev_end_s = -1.0
+    for ch in tl.chapters:
+        ns = round(_map_time(ch.start_s), 6)
+        if prev_end_s >= 0:
+            ns = max(ns, prev_end_s)
+        if ns <= prev_start_s:
+            ns = round(prev_start_s + 1e-4, 6)
+        if ns >= new_total_s - 1e-6:
+            continue
+        ne = round(min(new_total_s, _map_time(ch.end_s)), 6) if ch.end_s is not None else None
+        if ne is not None and ne <= ns:
+            continue
+        chapters_out.append(ch.model_copy(update={"start_s": ns, "end_s": ne}))
+        prev_start_s = ns
+        prev_end_s = ne if ne is not None else -1.0
+
+    brand = tl.brand
+    if brand is not None and brand.end_card_frames > at:
+        brand = brand.model_copy(update={"end_card_frames": at})
+    out_tl = tl.model_copy(update={
+        "cuts": tuple(new_cuts),
+        "cards": tuple(cards),
+        "chapters": tuple(chapters_out),
+        "brand": brand,
+        "total_frames": at,
+    })
     return Timeline.model_validate(out_tl.model_dump(mode="json")), report
 
 

@@ -22,6 +22,7 @@ from reelforge.backends.base import BackendError
 from reelforge.backends.comfy_remote import is_local
 from reelforge.backends.local_llm_router import LocalLLMRouter, Route
 from reelforge.backends.procedural import ProceduralSpec
+from reelforge.backends.registry import local_gpu_disabled
 from reelforge.pipeline.autopilot import Brief
 from reelforge.pipeline.report import ErrorCode
 from reelforge.pipeline.timing import resolve_timing
@@ -135,6 +136,11 @@ def plan_topic(topic: str, seed: int = 1) -> tuple[Brief, list[str]]:
     if not (topic := topic.strip()):
         raise ValueError("the topic is empty")
     route = _route()
+    if is_local(route.url) and route.uses_gpu and local_gpu_disabled():
+        raise TopicError(
+            ErrorCode.LLM_NOT_CONFIGURED,
+            "local LLM endpoint blocked while local GPU is disabled (--no-local-gpu / REELFORGE_DISABLE_LOCAL_GPU=1)",
+        )
     try:
         router = LocalLLMRouter([route])
     except BackendError:

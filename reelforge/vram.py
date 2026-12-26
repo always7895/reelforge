@@ -40,7 +40,7 @@ def _visible_gpu_id() -> str | None:
     if raw is None:
         return "0"
     tokens = [t.strip() for t in raw.split(",") if t.strip()]
-    if not tokens or tokens[0] in ("-1", "none", "NoDevFiles"):
+    if not tokens or tokens[0].lower() in ("-1", "none", "nodevfiles"):
         return None
     return tokens[0]
 
@@ -64,7 +64,9 @@ def free_vram_mib(timeout_s: float = 5.0) -> int | None:
 
 
 def comfy_queue_busy(url: str | None = None, *, timeout_s: float = 3.0) -> bool | None:
-    """True if local ComfyUI has running or pending jobs, False if idle, None if unreachable."""
+    """True if local ComfyUI has running or pending jobs, False if idle, None if unreachable or local GPU is locked."""
+    if _local_gpu_locked():
+        return None
     target = (url or env_get("COMFY_LOCAL_URL") or DEFAULT_COMFY_URL).rstrip("/")
     if not is_local(target):
         return None

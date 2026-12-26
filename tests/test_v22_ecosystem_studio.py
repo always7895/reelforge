@@ -129,9 +129,9 @@ def _make_lip_video(
 
 # ==================== M2.6: Version, Hard Locks & Backward Compatibility ====================
 def test_m26_version_and_hard_locks():
-    assert reelforge.__version__ == "5.0.0"
+    assert reelforge.__version__ == "6.0.0"
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "5.0.0"' in pyproject
+    assert 'version = "6.0.0"' in pyproject
     block = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
     deps = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
     assert len(deps) == 5
@@ -143,7 +143,7 @@ def test_m26_version_and_hard_locks():
     assert callable(net_guard.build_safe_opener) and callable(net_guard.urlopen_safe)
     # Zero hype claims in metadata and docs
     meta = json.loads((ROOT / "GITHUB_METADATA_BILINGUAL.json").read_text(encoding="utf-8"))
-    assert meta["release"]["tag"] == "v5.0.0"
+    assert meta["release"]["tag"] == "v6.0.0"
     assert not enforced_rules._HYPE_RX.search(meta["release"]["notes"])
 
 

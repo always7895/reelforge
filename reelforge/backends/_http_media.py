@@ -23,7 +23,7 @@ from reelforge import net_guard
 from reelforge.backends.base import BackendError
 from reelforge.backends.http_job import mask_secret
 from reelforge.backends.registry import local_gpu_disabled
-from reelforge.media import is_media
+from reelforge.media import is_media, sha256_file
 from reelforge.providers import API_KEY_ENV_RX
 
 
@@ -165,3 +165,41 @@ def atomic_write_verified_media(
         return out, meta
     finally:
         part.unlink(missing_ok=True)
+
+
+class HTTPVideoWorkerBase:
+    """Shared base for Stage 3.5 enhance & matting HTTP workers (endpoint/key validation, loopback lock, bounded b64 upload)."""
+
+    provider_id: str = "worker"
+    route_path: str = "/v1/process"
+    max_bytes: int = 512 * 1024 * 1024
+
+    def __init__(self, endpoint: str, *, api_key_env: str = "", timeout_s: float = 240.0):
+        self.endpoint, self.is_loopback = validate_service_url(endpoint, label=self.provider_id)
+        self.api_key_env = validate_api_key_env(api_key_env, label=self.provider_id)
+        self.timeout_s = float(timeout_s)
+
+    def _read_video_b64(self, source: Path) -> tuple[Path, str, str]:
+        if self.is_loopback and local_gpu_disabled():
+            raise BackendError(
+                f"{self.provider_id}: local loopback worker blocked while --no-local-gpu / REELFORGE_DISABLE_LOCAL_GPU=1 is active"
+            )
+        src = Path(source)
+        if not src.is_file() or not is_media(src):
+            raise BackendError(f"{self.provider_id}: invalid source clip {src.name}")
+        if src.stat().st_size > self.max_bytes:
+            raise BackendError(f"{self.provider_id}: source clip exceeds {self.max_bytes} byte limit")
+        return src, sha256_file(src), base64.b64encode(src.read_bytes()).decode("ascii")
+
+    def _post_video_payload(self, payload: dict[str, Any], *, json_b64_keys: tuple[str, ...]) -> bytes:
+        return post_media_json(
+            f"{self.endpoint}{self.route_path}",
+            payload,
+            label=self.provider_id,
+            accept="application/octet-stream, video/mp4, application/json",
+            token_env=self.api_key_env,
+            strict_https_token=True,
+            timeout=self.timeout_s,
+            max_bytes=self.max_bytes,
+            json_b64_keys=json_b64_keys,
+        )

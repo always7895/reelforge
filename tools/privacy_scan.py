@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import tarfile
 import unicodedata
 import zipfile
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 LOCAL_TERMS = ".privacy_terms.local"
@@ -73,7 +75,14 @@ _NEEDLES: dict[str, tuple[bool, tuple[str, ...]]] = {
     "modal-key": (False, ("ak-", "as-")),
     "replicate-token": (False, ("r8_",)),
     "fal-key": (False, (":",)),
-    "webhook-url": (False, ("://",)),
+    "webhook-url": (False, (
+        "hooks.slack.com/services/",
+        "discord.com/api/webhooks/",
+        "discordapp.com/api/webhooks/",
+        "qyapi.weixin.qq.com/cgi-bin/webhook/send",
+        "open.feishu.cn/open-apis/bot/v2/hook/",
+        "oapi.dingtalk.com/robot/send",
+    )),
     "private-key": (False, ("-----BEGIN ",)),
     "bearer-token": (True, ("bearer",)),
     "windows-user-path": (True, ("users",)),
@@ -84,6 +93,10 @@ _NEEDLES: dict[str, tuple[bool, tuple[str, ...]]] = {
     "private-address": (False, ("10.", "192.168.", "172.")),
     "email": (False, ("@",)),
 }
+_FAL_PRE_RX = re.compile(r":(?=[0-9a-fA-F]{16})")
+_BIN_ASCII_RX = re.compile(rb"[\x20-\x7e\t\r\n]{6,}")
+_BIN_U16LE_RX = re.compile(rb"(?:[\x20-\x7e\t\r\n]\x00){6,}")
+_BIN_U16BE_RX = re.compile(rb"(?:\x00[\x20-\x7e\t\r\n]){6,}")
 _UNI_ESC_RX = re.compile(r"\\+u([0-9a-fA-F]{4})")
 
 
@@ -94,6 +107,7 @@ def normalize(text: str) -> str:
 def _scan_chunk(text: str, terms: frozenset[str], skip: tuple[str, ...], line_offset: int = 0) -> set[tuple[int, str, str]]:
     out: set[tuple[int, str, str]] = set()
     low_ascii: str | None = None
+    has_win_sep: bool | None = None
     for rule, rx in PATTERNS.items():
         if rule in skip:
             continue
@@ -106,6 +120,13 @@ def _scan_chunk(text: str, terms: frozenset[str], skip: tuple[str, ...], line_of
             hay = text
         if not any(n in hay for n in needles):
             continue
+        if rule == "fal-key" and ("-" not in text or _FAL_PRE_RX.search(text) is None):
+            continue
+        if rule in ("windows-user-path", "windows-project-path"):
+            if has_win_sep is None:
+                has_win_sep = (":\\" in text) or (":/" in text)
+            if not has_win_sep:
+                continue
         for m in rx.finditer(text):
             out.add((line_offset + text.count("\n", 0, m.start()) + 1, rule, m[0][:4] + "***"))
     if terms:
@@ -127,11 +148,20 @@ def scan_text(text: str, terms: frozenset[str] = frozenset(), skip: tuple[str, .
 
 def scan_blob(name: str, raw: bytes, terms: frozenset[str]) -> list[str]:
     """Name and content of one file."""
-    texts = [raw.decode("utf-8", "ignore")]
-    if b"\0" in raw[:4096]:  # UTF-16 text and metadata inside binaries
-        texts += [raw.decode("utf-16-le", "ignore"), raw.decode("utf-16-be", "ignore")]
-    return [f"{name}: {rule} in file name" for _, rule, _ in scan_text(name, terms)] + \
-        [f"{name}:{line}: {rule} {match}" for t in texts for line, rule, match in scan_text(t, terms)]
+    name_hits = [f"{name}: {rule} in file name" for _, rule, _ in scan_text(name, terms)]
+    if b"\0" in raw[:4096]:  # binary or UTF-16 file
+        if len(raw) > 4096 and not terms:
+            # Extract >=6-char printable ASCII / UTF-16 runs in C so compressed binaries (GIF/PNG/MP4) avoid regex thrashing.
+            texts = [
+                b"\n".join(_BIN_ASCII_RX.findall(raw)).decode("ascii", "ignore"),
+                b"\n\x00".join(_BIN_U16LE_RX.findall(raw)).decode("utf-16-le", "ignore"),
+                b"\x00\n".join(_BIN_U16BE_RX.findall(raw)).decode("utf-16-be", "ignore"),
+            ]
+        else:
+            texts = [raw.decode("utf-8", "ignore"), raw.decode("utf-16-le", "ignore"), raw.decode("utf-16-be", "ignore")]
+    else:
+        texts = [raw.decode("utf-8", "ignore")]
+    return name_hits + [f"{name}:{line}: {rule} {match}" for t in texts if t for line, rule, match in scan_text(t, terms)]
 
 
 def git(root: Path, *args: str) -> str | None:
@@ -184,6 +214,27 @@ def scan_dist(root: Path, terms: frozenset[str]) -> tuple[int, list[str]]:
     return n, found
 
 
+def _scan_file_batch(args: tuple[str, list[str], frozenset[str]]) -> list[str]:
+    root_s, rels, terms = args
+    root = Path(root_s)
+    out: list[str] = []
+    for rel in rels:
+        out.extend(scan_blob(rel, (root / rel).read_bytes(), terms))
+    return out
+
+
+def _scan_git_batch(args: tuple[str, list[str], frozenset[str]]) -> tuple[list[str], list[str]]:
+    root_s, batch, terms = args
+    root = Path(root_s)
+    meta = git(root, "log", "--no-walk", "--format=%h %an %ae %cn %ce %s %b", *batch)
+    body = git(root, "log", "--no-walk", "--format=commit %h", "-p", "--text", "--no-ext-diff", "--no-textconv", *batch)
+    if meta is None or body is None:
+        raise RuntimeError("git log failed; refusing to report a clean scan")
+    b_found = [f"git metadata: {rule} {match}" for _, rule, match in scan_text(meta, terms, skip=("email",))]
+    b_found += [f"git history: {rule} {match}" for rule, match in sorted({(r, m) for _, r, m in scan_text(body, terms)})]
+    return batch, b_found
+
+
 def _scan_git_history(root: Path, terms: frozenset[str]) -> list[str]:
     """Scan all git commit metadata and patches, caching verified-clean commit OIDs in .git/reelforge_privacy_cache.json."""
     oids_raw = git(root, "rev-list", "--all")
@@ -210,19 +261,25 @@ def _scan_git_history(root: Path, terms: frozenset[str]) -> list[str]:
     if not new_oids:
         return []
     found: list[str] = []
-    batch_size = 150
-    for i in range(0, len(new_oids), batch_size):
-        batch = new_oids[i : i + batch_size]
-        meta = git(root, "log", "--no-walk", "--format=%h %an %ae %cn %ce %s %b", *batch)
-        body = git(root, "log", "--no-walk", "--format=commit %h", "-p", "--text", "--no-ext-diff", "--no-textconv", *batch)
-        if meta is None or body is None:
-            raise RuntimeError("git log failed; refusing to report a clean scan")
-        b_found = [f"git metadata: {rule} {match}" for _, rule, match in scan_text(meta, terms, skip=("email",))]
-        b_found += [f"git history: {rule} {match}" for rule, match in sorted({(r, m) for _, r, m in scan_text(body, terms)})]
-        if b_found:
-            found.extend(b_found)
-        else:
-            clean_set.update(batch)
+    workers = min(4, os.cpu_count() or 1)
+    # Parallelize multi-commit cold git scans across processes (bypasses Python re GIL) when git is not monkeypatched.
+    if len(new_oids) >= 24 and workers > 1 and git is _ORIG_GIT:
+        chunk = max(8, (len(new_oids) + workers - 1) // workers)
+        tasks = [(str(root), new_oids[i : i + chunk], terms) for i in range(0, len(new_oids), chunk)]
+        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+            for batch, b_found in pool.map(_scan_git_batch, tasks):
+                if b_found:
+                    found.extend(b_found)
+                else:
+                    clean_set.update(batch)
+    else:
+        batch_size = 150
+        for i in range(0, len(new_oids), batch_size):
+            batch, b_found = _scan_git_batch((str(root), new_oids[i : i + batch_size], terms))
+            if b_found:
+                found.extend(b_found)
+            else:
+                clean_set.update(batch)
     if cache_file is not None and clean_set:
         try:
             cache_file.write_text(json.dumps({"key": cache_key, "clean": sorted(clean_set)}), encoding="utf-8")
@@ -231,12 +288,23 @@ def _scan_git_history(root: Path, terms: frozenset[str]) -> list[str]:
     return found
 
 
+_ORIG_GIT = git
+
+
 def scan_repo(root: Path, terms_file: Path | None = None) -> tuple[int, list[str]]:
     root = root.resolve()
     terms = frozenset(normalize(x.strip()) for f in (root / LOCAL_TERMS, terms_file) if f and (f == terms_file or f.is_file())
                       for x in f.read_text(encoding="utf-8").splitlines() if x.strip())
     checked = files(root)
-    found = [x for p in checked for x in scan_blob(p.relative_to(root).as_posix(), p.read_bytes(), terms)]
+    rels = [p.relative_to(root).as_posix() for p in checked]
+    total_bytes = sum(p.stat().st_size for p in checked)
+    workers = min(4, os.cpu_count() or 1)
+    if total_bytes >= 8_000_000 and len(rels) >= 16 and workers > 1:
+        shards = [rels[i::workers] for i in range(workers)]
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            found = [x for res in pool.map(_scan_file_batch, [(str(root), s, terms) for s in shards]) for x in res]
+    else:
+        found = [x for p, rel in zip(checked, rels) for x in scan_blob(rel, p.read_bytes(), terms)]
     if (root / ".git").exists() and git(root, "rev-parse", "--verify", "-q", "HEAD"):
         found += _scan_git_history(root, terms)
     extra, more = scan_dist(root, terms) if (root / ".git").exists() else (0, [])

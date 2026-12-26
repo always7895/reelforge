@@ -5,10 +5,13 @@ a temporary folder. The built-in tables are computed from the formulas below. A 
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import queue
 import subprocess
 import tempfile
 import threading
+from collections import OrderedDict
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
@@ -71,9 +74,10 @@ class Look(Quiet):
         return []
 
 
-def read_cube(path: Path) -> np.ndarray:
-    """The table as (n^3, 3), red fastest. Only the plain form is read: one 3D table with inputs and outputs from 0 to 1."""
-    if path.stat().st_size > MAX_BYTES:
+@lru_cache(maxsize=16)
+def _read_cube_cached(resolved: str, size: int, mtime_ns: int) -> np.ndarray:
+    path = Path(resolved)
+    if size > MAX_BYTES:
         raise ValueError("the file is too large")
     n, rows = 0, []
     for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
@@ -98,41 +102,58 @@ def read_cube(path: Path) -> np.ndarray:
     table = np.array(rows)
     if not np.isfinite(table).all() or table.min() < -0.01 or table.max() > 1.01:
         raise ValueError("values outside 0 to 1")
-    return table.clip(0, 1)
+    out = table.clip(0, 1)
+    out.setflags(write=False)
+    return out
 
 
-def built_in(name: str) -> np.ndarray:
+def read_cube(path: Path) -> np.ndarray:
+    """The table as (n^3, 3), red fastest. Only the plain form is read: one 3D table with inputs and outputs from 0 to 1."""
+    st = path.stat()
+    return _read_cube_cached(str(path.resolve()), st.st_size, st.st_mtime_ns).copy()
+
+
+@lru_cache(maxsize=16)
+def _built_in_cached(name: str) -> np.ndarray:
     b, g, r = np.meshgrid(*[np.linspace(0, 1, SIZE)] * 3, indexing="ij")
     x = np.stack([r, g, b], axis=-1).reshape(-1, 3)
     y = (x @ [0.2126, 0.7152, 0.0722])[:, None]
     if name == "mono":
-        return np.repeat(y * y * (3 - 2 * y) * 0.5 + y * 0.5, 3, axis=1)
-    if name in ("warm_film", "cool_tech"):
+        out = np.repeat(y * y * (3 - 2 * y) * 0.5 + y * 0.5, 3, axis=1)
+    elif name in ("warm_film", "cool_tech"):
         curve = 0.65 * x + 0.35 * x * x * (3 - 2 * x)  # a mild S
         low, high = {"warm_film": ([-0.01, 0.01, 0.03], [0.05, 0.015, -0.05]), "cool_tech": ([-0.02, 0.005, 0.035], [-0.03, 0.01, 0.03])}[name]
-        return (curve + (1 - y) ** 2 * y * 4 * np.array(low) + y * np.array(high)).clip(0, 1)
-    s_curve = x * x * (3 - 2 * x)
-    if name == "teal_orange":
-        curve = 0.60 * x + 0.40 * s_curve
-        sat = y + 1.08 * (curve - y)
-        return (sat + (1 - y) ** 2 * y * 4 * np.array([-0.045, 0.02, 0.055]) + y * np.array([0.06, 0.015, -0.06])).clip(0, 1)
-    if name == "bleach_bypass":
-        desat = 0.55 * x + 0.45 * y
-        s_desat = desat * desat * (3 - 2 * desat)
-        return (0.35 * desat + 0.65 * s_desat + (1 - y) ** 2 * y * 4 * np.array([-0.015, 0.0, 0.02])).clip(0, 1)
-    if name == "pastel_airy":
-        lifted = 0.05 + 0.93 * x
-        soft = 0.82 * lifted + 0.18 * (0.05 + 0.93 * y)
-        return (soft + y * np.array([0.02, 0.015, 0.005])).clip(0, 1)
-    if name == "cel_vivid":
-        vivid = (y + 1.25 * (x - y)).clip(0, 1)
-        s_vivid = vivid * vivid * (3 - 2 * vivid)
-        return (0.75 * vivid + 0.25 * s_vivid + y * np.array([0.015, 0.01, 0.01])).clip(0, 1)
-    if name == "commercial_clean":
-        curve = 0.80 * x + 0.20 * s_curve
-        clean = y + 1.08 * (curve - y)
-        return (clean + y * np.array([0.01, 0.01, 0.01])).clip(0, 1)
-    raise ValueError(f"unknown built-in lut {name!r}")
+        out = (curve + (1 - y) ** 2 * y * 4 * np.array(low) + y * np.array(high)).clip(0, 1)
+    else:
+        s_curve = x * x * (3 - 2 * x)
+        if name == "teal_orange":
+            curve = 0.60 * x + 0.40 * s_curve
+            sat = y + 1.08 * (curve - y)
+            out = (sat + (1 - y) ** 2 * y * 4 * np.array([-0.045, 0.02, 0.055]) + y * np.array([0.06, 0.015, -0.06])).clip(0, 1)
+        elif name == "bleach_bypass":
+            desat = 0.55 * x + 0.45 * y
+            s_desat = desat * desat * (3 - 2 * desat)
+            out = (0.35 * desat + 0.65 * s_desat + (1 - y) ** 2 * y * 4 * np.array([-0.015, 0.0, 0.02])).clip(0, 1)
+        elif name == "pastel_airy":
+            lifted = 0.05 + 0.93 * x
+            soft = 0.82 * lifted + 0.18 * (0.05 + 0.93 * y)
+            out = (soft + y * np.array([0.02, 0.015, 0.005])).clip(0, 1)
+        elif name == "cel_vivid":
+            vivid = (y + 1.25 * (x - y)).clip(0, 1)
+            s_vivid = vivid * vivid * (3 - 2 * vivid)
+            out = (0.75 * vivid + 0.25 * s_vivid + y * np.array([0.015, 0.01, 0.01])).clip(0, 1)
+        elif name == "commercial_clean":
+            curve = 0.80 * x + 0.20 * s_curve
+            clean = y + 1.08 * (curve - y)
+            out = (clean + y * np.array([0.01, 0.01, 0.01])).clip(0, 1)
+        else:
+            raise ValueError(f"unknown built-in lut {name!r}")
+    out.setflags(write=False)
+    return out
+
+
+def built_in(name: str) -> np.ndarray:
+    return _built_in_cached(name).copy()
 
 
 def active_window(width: int, height: int, letterbox: str) -> tuple[int, int]:
@@ -206,15 +227,38 @@ def _match_cuts_stream(
         yield i, apply_cut_gains(f, gains)
 
 
+_CUBE_CACHE_LOCK = threading.Lock()
+_CUBE_BYTES_CACHE: OrderedDict[tuple[tuple[int, ...], bytes], bytes] = OrderedDict()
+
+
+def _cube_bytes(table: np.ndarray) -> bytes:
+    """Serialize 3D LUT table to bit-exact ASCII .cube bytes with bounded in-memory LRU caching."""
+    arr = np.ascontiguousarray(table, dtype=np.float64)
+    key = (arr.shape, hashlib.blake2b(arr.tobytes(), digest_size=16).digest())
+    with _CUBE_CACHE_LOCK:
+        if (cached := _CUBE_BYTES_CACHE.get(key)) is not None:
+            _CUBE_BYTES_CACHE.move_to_end(key)
+            return cached
+    buf = io.BytesIO()
+    buf.write(f"LUT_3D_SIZE {round(len(arr) ** (1 / 3))}\n".encode("ascii"))
+    np.savetxt(buf, arr, fmt="%.6f")
+    data = buf.getvalue()
+    with _CUBE_CACHE_LOCK:
+        _CUBE_BYTES_CACHE[key] = data
+        _CUBE_BYTES_CACHE.move_to_end(key)
+        while len(_CUBE_BYTES_CACHE) > 16:
+            _CUBE_BYTES_CACHE.popitem(last=False)
+    return data
+
+
 def _through(table: np.ndarray, frames: Iterator[tuple[int, np.ndarray]], width: int, height: int) -> Iterator[tuple[int, np.ndarray]]:
     """FFmpeg lut3d as a filter between two pipes. A thread feeds it, because it holds frames back before it answers."""
     ffmpeg = tool("ffmpeg")
     ffmpeg = str(Path(ffmpeg).resolve()) if Path(ffmpeg).is_file() else ffmpeg
     size, numbers, trouble = width * height * 3, queue.SimpleQueue(), []
+    cube_data = _cube_bytes(table)
     with tempfile.TemporaryDirectory() as folder:
-        with open(Path(folder) / "look.cube", "w", encoding="ascii", newline="\n") as f:
-            f.write(f"LUT_3D_SIZE {round(len(table) ** (1 / 3))}\n")
-            np.savetxt(f, table, fmt="%.6f")
+        (Path(folder) / "look.cube").write_bytes(cube_data)
         p = subprocess.Popen([ffmpeg, "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-i", "-", "-vf", "lut3d=file=look.cube:interp=tetrahedral",
                               "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=folder)

@@ -98,6 +98,113 @@ def test_strip_identity():
     assert "#1a2b3c4" in out and "https://example.com/a" in out
 
 
+def test_strip_identity_preserves_reelforge_domain_identifiers():
+    diff_text = (
+        'provider = "qwen3_tts"  # or qwen3-tts\n'
+        'url = "llama.cpp"  # GEMINI_API_KEY / ANTHROPIC_API_KEY / DEEPSEEK_API_KEY\n'
+        'plat = KNOWN_CLOUD_PLATFORMS["gemini"]\n'
+        'cfg = "claude_desktop_config.json"\n'
+        'Note: written by claude opus 4.8 and gemini 3 pro under A_full_current.\n'
+    )
+    out = ab.strip_identity(diff_text, literals=["A_full_current"])
+    for keep in (
+        '"qwen3_tts"', "qwen3-tts", '"llama.cpp"', "GEMINI_API_KEY", "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY", 'KNOWN_CLOUD_PLATFORMS["gemini"]', "claude_desktop_config.json",
+    ):
+        assert keep in out
+    assert "A_full_current" not in out and "opus" not in out
+
+
+def test_audit_transcript_detailed_separates_opened_vs_system_prompt_only():
+    own = {
+        "a.md": "Unique rule A for creative production discipline.\n",
+        "b.md": "Unique rule B injected only into system prompt.\n",
+        "c.md": "Unique rule C sitting unopened on disk.\n",
+    }
+    others = [{"z.md": "Foreign exclusive rule line from another condition.\n"}]
+    events = [
+        {"type": "init", "cwd": "/box/t1", "model": "m1", "system_files": ["b.md"], "system_prompt": own["b.md"]},
+        {"type": "tool", "name": "Read", "input": {"path": "/box/t1/a.md"}, "output": own["a.md"], "error": False},
+        {"type": "end", "ok": True},
+    ]
+    res = ab.audit_transcript(events, "/box/t1", own, others, model="m1", detailed=True)
+    assert res["valid"] is True
+    assert res["opened_via_tool"] == ["a.md"]
+    assert res["system_prompt_only"] == ["b.md"]
+    assert res["never_opened"] == ["c.md"]
+
+    # System prompt cross-leak MUST fail validation
+    leaky = [{"type": "init", "cwd": "/box/t1", "model": "m1", "system_prompt": others[0]["z.md"]}, {"type": "end", "ok": True}]
+    bad = ab.audit_transcript(leaky, "/box/t1", own, others, model="m1", detailed=True)
+    assert bad["valid"] is False and "CROSS_LEAK init" in bad["problems"]
+
+
+def test_paired_prereg_full_lifecycle_and_file_guardrail(tmp_path):
+    preg = ab.PairedPrereg(
+        conditions={
+            "A_full": {
+                "skills/s1.md": "Rule one for commercial rights verification and HOLD.\n",
+                "docs/unused.md": "Verbose reference manual nobody ever opens during trials.\n" * 4,
+            },
+            "B_lean": {
+                "skills/s1.md": "Rule one for commercial rights verification and HOLD.\n",
+                "skills/s2.md": "Secondary unused skill note kept on disk without reading.\n",
+            },
+            "C_min": {
+                "ROOT.md": "HOLD default; run schema.\n",
+            },
+        },
+        tasks={
+            "task1_prod": ab.TaskSpec(task="Build brief.\n", deliverables=("brief.json",), rubric={"craft": 10}, auto_probe_max=20.0),
+            "task2_code": ab.TaskSpec(task="Fix defect.\n", deliverables=("git.diff",), rubric={"fit": 10}, auto_probe_max=20.0),
+        },
+        repeats=2,
+        margin=2.0,
+        model="m1",
+        probe_sha256="a" * 64,
+    )
+    r = tmp_path / "paired_run"
+    created = ab.prepare_paired(r, preg)
+    assert set(created) == {"task1_prod", "task2_code"} and all(len(v) == 6 for v in created.values())
+    key = json.loads((r / "_private/key.json").read_text(encoding="utf-8"))
+    for task_id, trials_map in key["tasks"].items():
+        deliv = preg.tasks[task_id].deliverables[0]
+        for tid, cond in trials_map.items():
+            box = r / "trials" / task_id / tid
+            (box / deliv).write_text(f"deliverable for {cond} using qwen3_tts and llama.cpp\n", encoding="utf-8")
+            ev = [{"type": "init", "cwd": str(box.resolve()), "model": "m1"}]
+            if "skills/s1.md" in preg.conditions[cond]:
+                ev.append(tool("Read", file_path=str(box / "skills/s1.md"), output=preg.conditions[cond]["skills/s1.md"]))
+            ev.append({"type": "end", "ok": True})
+            (r / f"_private/transcripts/{task_id}/{tid}.jsonl").write_text("\n".join(json.dumps(x) for x in ev), encoding="utf-8")
+
+    pkts = ab.pack_paired(r, preg)
+    for _task_id, pkt in pkts.items():
+        body = pkt.read_text(encoding="utf-8")
+        assert "A_full" not in body and "B_lean" not in body and "C_min" not in body
+        assert "qwen3_tts" in body and "llama.cpp" in body
+
+    blind = json.loads((r / "_private/blind.json").read_text(encoding="utf-8"))["tasks"]
+    judges_by_task = {}
+    auto_by_task = {}
+    for task_id, trials_map in key["tasks"].items():
+        crit = next(iter(preg.tasks[task_id].rubric))
+        ids = blind[task_id]["ids"]
+        judges_by_task[task_id] = [{
+            ids[tid]: {crit: 9.0 if c in ("A_full", "B_lean") else 5.0}
+            for tid, c in trials_map.items()
+        }]
+        auto_by_task[task_id] = {tid: 19.0 if c == "B_lean" else (18.5 if c == "A_full" else 14.0) for tid, c in trials_map.items()}
+
+    sc = ab.score_paired(r, preg, judges_by_task, auto_by_task)
+    # A_full (27.5) fails to beat B_lean (28.0) by >= 2.0 -> pruned; B_lean beats C_min (19.0) by +9.0 >= 2.0 -> kept
+    assert sc["keep"] == "B_lean"
+    assert sc["kept_files"] == ["skills/s1.md"]
+    assert sc["pruned_never_opened_files"] == ["skills/s2.md"]
+    with pytest.raises(PermissionError):
+        ab.score_paired(r, preg.model_copy(update={"probe_sha256": "b" * 64}), judges_by_task, auto_by_task)
+
+
 def test_prune_goes_from_longest_to_shortest():
     v = ab.prune_verdict({"a": [9], "b": [8], "c": [5]}, {"a": 3, "b": 2, "c": 1}, 2)
     assert [s["kept"] for s in v["steps"]] == ["b", "b"] and v["keep"] == "b"

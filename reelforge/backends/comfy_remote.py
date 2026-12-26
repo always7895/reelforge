@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import socket
 import ssl
@@ -22,15 +23,16 @@ import urllib.request
 import uuid
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
-from reelforge.media import Encoder, atomic_write_json, probe, read_image, sha256_json
+from reelforge.cinema import CameraGrammar, compile_camera_prompt
+from reelforge.media import Encoder, atomic_write_json, probe, read_image, sha256_file, sha256_json
 from reelforge.net_guard import NoRedirect as _NoRedirect
 from reelforge.net_guard import SafeHTTPHandler, SafeHTTPSHandler, is_local
 
-from .base import BackendError, JobSpec, RenderBackend, RenderResult, Strict
+from .base import BackendError, JobSpec, RenderBackend, RenderResult, SourceRef, Strict
 from .registry import known_model, model
 
 _WAN22, _WAN21 = "Comfy-Org/Wan_2.2_ComfyUI_Repackaged", "Comfy-Org/Wan_2.1_ComfyUI_repackaged"
@@ -51,8 +53,55 @@ VIDEO_MODELS = [
            "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"),
     _model(_WAN21, "split_files/vae/wan_2.1_vae.safetensors", "vae", "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"),
 ]
+WAN22_TI2V_5B_MODELS = [
+    _model(_WAN22, "split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors", "diffusion_models", ""),
+    _model(_WAN21, "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", "text_encoders",
+           "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"),
+    _model(_WAN22, "split_files/vae/wan2.2_vae.safetensors", "vae", ""),
+]
 IMAGE_MODELS = [_model("Comfy-Org/flux1-schnell", "flux1-schnell-fp8.safetensors", "checkpoints",
                        "ead426278b49030e9da5df862994f25ce94ab2ee4df38b556ddddb3db093bf72")]
+_OPTIONAL_FRAME_ENGINES = frozenset({"wan22_ti2v_5b", "ltx_2", "vace"})
+
+_TRAJ_VECTORS: dict[str, tuple[float, float, float, float, int]] = {
+    "static": (0.0, 0.0, 0.0, 0.0, 24), "dolly_in": (0.0, 0.0, 0.6, 0.0, 84), "dolly_out": (0.0, 0.0, -0.6, 0.0, 84),
+    "truck_left": (-0.6, 0.0, 0.0, 0.0, 96), "truck_right": (0.6, 0.0, 0.0, 0.0, 96), "orbit": (0.5, 0.0, 0.15, 0.0, 118),
+    "crane_up": (0.0, 0.6, 0.15, 0.0, 108), "handheld": (0.15, 0.1, 0.1, 3.0, 128), "rack_focus": (0.0, 0.0, 0.2, 0.0, 64),
+    "whip_pan": (1.0, 0.0, 0.0, 0.0, 200),
+}
+_ANGLE_OFFSETS: dict[str, tuple[float, float]] = {
+    "eye_level": (0.0, 0.0), "low_angle": (0.2, 0.0), "high_angle": (-0.2, 0.0), "dutch_tilt": (0.0, 12.0), "top_down": (-0.8, 0.0),
+}
+
+
+def compile_comfy_camera_conditioning(spec: CameraGrammar, *, shutter_angle_deg: float | None = None) -> dict[str, Any]:
+    """Translate cinema.py CameraGrammar metadata into structured ComfyUI video camera conditioning."""
+    pan, tilt, dolly, roll, bucket = _TRAJ_VECTORS[spec.trajectory]
+    dtilt, droll = _ANGLE_OFFSETS[spec.angle]
+    fov_deg = round(max(10.0, min(95.0, 2.0 * math.degrees(math.atan(24.0 / (2.0 * max(14, spec.focal_mm)))))), 2)
+    return {
+        "prompt_clause": compile_camera_prompt(spec), "shot_size": spec.shot_size, "angle": spec.angle,
+        "trajectory": spec.trajectory, "focal_mm": spec.focal_mm, "fov_deg": fov_deg,
+        "pan_speed": round(pan, 3), "tilt_speed": round(max(-1.0, min(1.0, tilt + dtilt)), 3),
+        "dolly_speed": round(dolly, 3), "roll_deg": round(roll + droll, 2), "motion_bucket": bucket,
+        "shutter_angle_deg": 180.0 if shutter_angle_deg is None else round(float(shutter_angle_deg), 2),
+    }
+
+
+class RetakeParams(Strict):
+    """Localized temporal retake window for LTX-2 / LTX-2.5 graphs."""
+    source_clip: str = Field(min_length=1)
+    source_sha256: str = ""
+    start_s: float = Field(ge=0.0)
+    end_s: float = Field(gt=0.0)
+    prompt: str = ""
+    reseed: bool = True
+
+    @model_validator(mode="after")
+    def _window(self):
+        if self.end_s <= self.start_s:
+            raise ValueError(f"retake end_s ({self.end_s}) must exceed start_s ({self.start_s})")
+        return self
 
 
 class ComfyParams(Strict):
@@ -62,6 +111,13 @@ class ComfyParams(Strict):
     cfg: float | None = Field(default=None, ge=0, le=30)
     files: dict[str, str] = {}
     camera_prompt: str = ""
+    camera_spec: CameraGrammar | None = None
+    shutter_angle_deg: float | None = Field(default=None, ge=15.0, le=360.0)
+    keep_native_audio: bool = False
+    retake: RetakeParams | None = None
+    vace_task: Literal["reference", "inpaint_replace", "depth", "pose", "extension"] = "reference"
+    control_strength: float = Field(default=1.0, ge=0.0, le=2.0)
+    context_window: int = Field(default=9, ge=1, le=33)
 
     @field_validator("engine")
     @classmethod
@@ -81,10 +137,15 @@ def comfy_errors(job: JobSpec) -> list[str]:
     if job.width % grid or job.height % grid:
         out.append(f"size {job.width}x{job.height} must be a multiple of {grid}, for example {'704x1280' if grid == 32 else '720x1280'}")
     if job.kind == "video":
-        if not job.frames:
+        if not job.frames and p.engine not in _OPTIONAL_FRAME_ENGINES:
             out.append("video needs a start frame")
         if job.num_frames % step != 1:
             out.append(f"num_frames {job.num_frames} must be {step}n+1, for example 81")
+        if p.retake is not None:
+            if p.engine != "ltx_2":
+                out.append("params.retake requires engine='ltx_2'")
+            elif p.retake.start_s >= job.num_frames / job.fps:
+                out.append(f"retake start_s ({p.retake.start_s}) exceeds shot duration ({job.num_frames / job.fps:.2f}s)")
     if not out and p.files and job.kind in ("video", "image") and (bad := set(p.files) - {k for k, v in build_workflow(job).items() if v["class_type"] in LOADERS}):
         out.append(f"files names unknown loader nodes {sorted(bad)}")
     return out
@@ -96,10 +157,19 @@ def input_name(job: JobSpec, slot: str) -> str:
     return f"reelforge_{sha[:16]}{path.suffix.lower()}"
 
 
+def _ref_upload_name(ref: SourceRef) -> str:
+    sha = ref.sha256 or (sha256_file(ref.path) if ref.path.is_file() else sha256_json(ref.path.name))
+    return f"reelforge_ref_{sha[:16]}{ref.path.suffix.lower() or '.png'}"
+
+
 def build_workflow(job: JobSpec) -> dict:
     """ComfyUI API-format graph. Pure function of the job."""
     p = ComfyParams(**job.params)
-    g = _flux(job, p) if job.kind == "image" else {"wan": _wan, "ltx": _ltx, "cogvideox": _cogvideox}[p.engine](job, p)
+    builders = {
+        "wan": _wan, "wan22_ti2v_5b": _wan22_ti2v_5b, "ltx": _ltx, "ltx_2": _ltx_2,
+        "vace": _vace, "framepack": _framepack, "cogvideox": _cogvideox,
+    }
+    g = _flux(job, p) if job.kind == "image" else builders[p.engine](job, p)
     for node, name in p.files.items():
         if node in g and (key := LOADERS.get(g[node]["class_type"])):
             g[node]["inputs"][key] = name
@@ -115,8 +185,8 @@ def n(cls: str, **inputs) -> dict:
 
 
 def _positive_prompt(job: JobSpec, p: ComfyParams) -> str:
-    """Append optional camera_prompt cleanly; when absent/blank, return job.prompt bit-identically."""
-    cam = p.camera_prompt.strip()
+    """Append optional camera_prompt or camera_spec clause cleanly; when absent/blank, return job.prompt bit-identically."""
+    cam = p.camera_prompt.strip() or (compile_camera_prompt(p.camera_spec) if p.camera_spec is not None else "")
     if not cam:
         return job.prompt
     base = job.prompt.rstrip()
@@ -124,6 +194,15 @@ def _positive_prompt(job: JobSpec, p: ComfyParams) -> str:
         return cam
     sep = " " if base.endswith((",", ".", ";")) else ", "
     return f"{base}{sep}{cam}"
+
+
+def _attach_camera_cond(g: dict, p: ComfyParams, pos_ref: list) -> list:
+    """Wire structured cinema.py camera conditioning node only when camera_spec is explicitly set."""
+    if p.camera_spec is None:
+        return pos_ref
+    cond = compile_comfy_camera_conditioning(p.camera_spec, shutter_angle_deg=p.shutter_angle_deg)
+    g["camera_cond"] = n("CameraControlConditioning", positive=pos_ref, **{k: v for k, v in cond.items() if k != "prompt_clause"})
+    return ["camera_cond", 0]
 
 
 def _flux(job: JobSpec, p: ComfyParams) -> dict:
@@ -153,9 +232,10 @@ def _wan(job: JobSpec, p: ComfyParams) -> dict:
         "pos": n("CLIPTextEncode", clip=["clip", 0], text=_positive_prompt(job, p)),
         "neg": n("CLIPTextEncode", clip=["clip", 0], text=job.negative_prompt),
         "start": n("LoadImage", image=input_name(job, "start")),
-        "flf": n("WanFirstLastFrameToVideo", positive=["pos", 0], negative=["neg", 0], vae=["vae", 0], width=job.width, height=job.height,
-                 length=job.num_frames, batch_size=1, start_image=["start", 0]),
     }
+    pos_ref = _attach_camera_cond(g, p, ["pos", 0])
+    g["flf"] = n("WanFirstLastFrameToVideo", positive=pos_ref, negative=["neg", 0], vae=["vae", 0], width=job.width, height=job.height,
+                 length=job.num_frames, batch_size=1, start_image=["start", 0])
     if job.frames.end:
         g["end"] = n("LoadImage", image=input_name(job, "end"))
         g["flf"]["inputs"]["end_image"] = ["end", 0]
@@ -169,6 +249,159 @@ def _wan(job: JobSpec, p: ComfyParams) -> dict:
         "save": n("SaveImage", images=["decode", 0], filename_prefix=f"reelforge/{job.id}"),
     }
     return g
+
+
+def _wan22_ti2v_5b(job: JobSpec, p: ComfyParams) -> dict:
+    """Wan 2.2 TI2V-5B single-model graph (fits 16GB Colab T4); supports both T2V and start/end I2V."""
+    files = [Path(m["path"]).name for m in WAN22_TI2V_5B_MODELS]
+    steps, cfg = p.steps or 24, 5.0 if p.cfg is None else p.cfg
+    g = {
+        "model": n("UNETLoader", unet_name=files[0], weight_dtype="fp8_e4m3fn"),
+        "clip": n("CLIPLoader", clip_name=files[1], type="wan"),
+        "vae": n("VAELoader", vae_name=files[2]),
+        "model_s": n("ModelSamplingSD3", model=["model", 0], shift=8.0),
+        "pos": n("CLIPTextEncode", clip=["clip", 0], text=_positive_prompt(job, p)),
+        "neg": n("CLIPTextEncode", clip=["clip", 0], text=job.negative_prompt),
+    }
+    pos_ref = _attach_camera_cond(g, p, ["pos", 0])
+    if job.frames:
+        g["start"] = n("LoadImage", image=input_name(job, "start"))
+        if job.frames.end:
+            g["end"] = n("LoadImage", image=input_name(job, "end"))
+            g["cond"] = n("WanFirstLastFrameToVideo", positive=pos_ref, negative=["neg", 0], vae=["vae", 0], width=job.width, height=job.height,
+                          length=job.num_frames, batch_size=1, start_image=["start", 0], end_image=["end", 0])
+            pos_out, neg_out, lat_out = ["cond", 0], ["cond", 1], ["cond", 2]
+        else:
+            g["latent"] = n("Wan22ImageToVideoLatent", vae=["vae", 0], width=job.width, height=job.height,
+                            length=job.num_frames, batch_size=1, start_image=["start", 0])
+            pos_out, neg_out, lat_out = pos_ref, ["neg", 0], ["latent", 0]
+    else:
+        g["latent"] = n("EmptyWanLatentVideo", width=job.width, height=job.height, length=job.num_frames, batch_size=1)
+        pos_out, neg_out, lat_out = pos_ref, ["neg", 0], ["latent", 0]
+    return g | {
+        "sample": n("KSampler", model=["model_s", 0], positive=pos_out, negative=neg_out, latent_image=lat_out,
+                    seed=job.seed, steps=steps, cfg=cfg, sampler_name="euler", scheduler="simple", denoise=1.0),
+        "decode": n("VAEDecode", samples=["sample", 0], vae=["vae", 0]),
+        "save": n("SaveImage", images=["decode", 0], filename_prefix=f"reelforge/{job.id}"),
+    }
+
+
+def _ltx_2(job: JobSpec, p: ComfyParams) -> dict:
+    """LTX-2 / LTX-2.5 synced audio-video graph with optional RetakeSpec temporal mask window."""
+    prompt = _positive_prompt(job, p)
+    if p.retake and p.retake.prompt.strip():
+        prompt = f"{prompt}, {p.retake.prompt.strip()}" if prompt else p.retake.prompt.strip()
+    seed = ((job.seed ^ 0x5A5A5A5A) & 0xFFFFFFFF) if (p.retake and p.retake.reseed) else job.seed
+    g = {
+        "ckpt": n("CheckpointLoaderSimple", ckpt_name="ltx-2-19b-dev-fp8.safetensors"),
+        "clip": n("CLIPLoader", clip_name="gemma_3_12b_it_fp8.safetensors", type="ltxv"),
+        "audio_vae": n("VAELoader", vae_name="ltx2_audio_vae.safetensors"),
+        "pos": n("CLIPTextEncode", clip=["clip", 0], text=prompt),
+        "neg": n("CLIPTextEncode", clip=["clip", 0], text=job.negative_prompt),
+        "latent": n("EmptyLTXVLatentVideo", width=job.width, height=job.height, length=job.num_frames, batch_size=1),
+        "audio_latent": n("EmptyLTX2AudioLatent", duration_s=round(job.num_frames / job.fps, 4), sample_rate=48000, batch_size=1),
+    }
+    pos_cur, neg_cur, lat_cur, has_guide = _attach_camera_cond(g, p, ["pos", 0]), ["neg", 0], ["latent", 0], False
+    if job.frames:
+        has_guide = True
+        g["start"] = n("LoadImage", image=input_name(job, "start"))
+        g["start_p"] = n("LTXVPreprocess", image=["start", 0], img_compression=35)
+        g["guide"] = n("LTXVAddGuide", positive=pos_cur, negative=neg_cur, vae=["ckpt", 2], latent=lat_cur,
+                       image=["start_p", 0], frame_idx=0, strength=1.0)
+        pos_cur, neg_cur, lat_cur = ["guide", 0], ["guide", 1], ["guide", 2]
+        if job.frames.end:
+            g["end"] = n("LoadImage", image=input_name(job, "end"))
+            g["end_p"] = n("LTXVPreprocess", image=["end", 0], img_compression=35)
+            g["guide_end"] = n("LTXVAddGuide", positive=pos_cur, negative=neg_cur, vae=["ckpt", 2], latent=lat_cur,
+                               image=["end_p", 0], frame_idx=-1, strength=1.0)
+            pos_cur, neg_cur, lat_cur = ["guide_end", 0], ["guide_end", 1], ["guide_end", 2]
+    g["cond"] = n("LTXVConditioning", positive=pos_cur, negative=neg_cur, frame_rate=float(job.fps))
+    g["sigmas"] = n("LTXVScheduler", steps=p.steps or 28, max_shift=2.05, base_shift=0.95, stretch=True, terminal=0.1, latent=lat_cur)
+    g["sampler"] = n("KSamplerSelect", sampler_name="euler")
+    sample_inputs: dict[str, Any] = {
+        "model": ["ckpt", 0], "positive": ["cond", 0], "negative": ["cond", 1], "sampler": ["sampler", 0],
+        "sigmas": ["sigmas", 0], "video_latent": lat_cur, "audio_latent": ["audio_latent", 0],
+        "noise_seed": seed, "cfg": 3.5 if p.cfg is None else p.cfg, "sync_audio": True,
+    }
+    if p.retake is not None:
+        start_f = max(0, min(job.num_frames - 1, round(p.retake.start_s * job.fps)))
+        end_f = max(start_f + 1, min(job.num_frames, round(p.retake.end_s * job.fps)))
+        ext = Path(p.retake.source_clip).suffix.lower() or ".mp4"
+        src_name = f"reelforge_retake_{p.retake.source_sha256[:16]}{ext}" if p.retake.source_sha256 else Path(p.retake.source_clip).name
+        g["retake_src"] = n("LoadVideo", video=src_name)
+        g["retake_mask"] = n("LTX2RetakeTemporalMask", video=["retake_src", 0], start_frame=start_f, end_frame=end_f,
+                             total_frames=job.num_frames, fps=float(job.fps), feather_frames=2)
+        sample_inputs |= {"source_video": ["retake_src", 0], "retake_mask": ["retake_mask", 0]}
+    g["sample"] = n("LTX2AVSampler", **sample_inputs)
+    vid_lat = ["sample", 0]
+    if has_guide:
+        g["crop"] = n("LTXVCropGuides", positive=["cond", 0], negative=["cond", 1], latent=vid_lat)
+        vid_lat = ["crop", 2]
+    return g | {
+        "decode": n("VAEDecode", samples=vid_lat, vae=["ckpt", 2]),
+        "audio_decode": n("LTX2AudioVAEDecode", samples=["sample", 1], vae=["audio_vae", 0]),
+        "save": n("SaveImage", images=["decode", 0], filename_prefix=f"reelforge/{job.id}"),
+        "save_audio": n("SaveAudio", audio=["audio_decode", 0], filename_prefix=f"reelforge/{job.id}_audio"),
+    }
+
+
+def _vace(job: JobSpec, p: ComfyParams) -> dict:
+    """VACE unified reference/control video graph (Wan 2.1/2.2 Apache-2.0 base)."""
+    g = {
+        "model": n("UNETLoader", unet_name="wan2.1_vace_14B_fp8_scaled.safetensors", weight_dtype="default"),
+        "clip": n("CLIPLoader", clip_name="umt5_xxl_fp8_e4m3fn_scaled.safetensors", type="wan"),
+        "vae": n("VAELoader", vae_name="wan_2.1_vae.safetensors"),
+        "model_s": n("ModelSamplingSD3", model=["model", 0], shift=8.0),
+        "pos": n("CLIPTextEncode", clip=["clip", 0], text=_positive_prompt(job, p)),
+        "neg": n("CLIPTextEncode", clip=["clip", 0], text=job.negative_prompt),
+    }
+    vace_in: dict[str, Any] = {
+        "positive": _attach_camera_cond(g, p, ["pos", 0]), "negative": ["neg", 0], "vae": ["vae", 0],
+        "width": job.width, "height": job.height, "length": job.num_frames, "batch_size": 1,
+        "vace_task": p.vace_task, "control_strength": p.control_strength,
+    }
+    if job.frames:
+        g["start"] = n("LoadImage", image=input_name(job, "start"))
+        vace_in["start_image"] = ["start", 0]
+        if job.frames.end:
+            g["end"] = n("LoadImage", image=input_name(job, "end"))
+            vace_in["end_image"] = ["end", 0]
+    for i, ref in enumerate(job.refs):
+        g[f"ref_{i}"] = n("LoadImage", image=_ref_upload_name(ref))
+        vace_in[f"reference_image_{i}"] = [f"ref_{i}", 0]
+    g["vace_cond"] = n("WanVaceToVideo", **vace_in)
+    return g | {
+        "sample": n("KSampler", model=["model_s", 0], positive=["vace_cond", 0], negative=["vace_cond", 1], latent_image=["vace_cond", 2],
+                    seed=job.seed, steps=p.steps or 24, cfg=5.0 if p.cfg is None else p.cfg, sampler_name="euler", scheduler="simple", denoise=1.0),
+        "decode": n("VAEDecode", samples=["sample", 0], vae=["vae", 0]),
+        "save": n("SaveImage", images=["decode", 0], filename_prefix=f"reelforge/{job.id}"),
+    }
+
+
+def _framepack(job: JobSpec, p: ComfyParams) -> dict:
+    """FramePack O(1)-VRAM progressive longshot graph."""
+    g = {
+        "model": n("UNETLoader", unet_name="framepack_i2v_hy_fp8_scaled.safetensors", weight_dtype="fp8_e4m3fn"),
+        "clip": n("CLIPLoader", clip_name="llava_llama3_fp8_scaled.safetensors", type="hunyuan_video"),
+        "vae": n("VAELoader", vae_name="hunyuan_video_vae_bf16.safetensors"),
+        "pos": n("CLIPTextEncode", clip=["clip", 0], text=_positive_prompt(job, p)),
+        "neg": n("CLIPTextEncode", clip=["clip", 0], text=job.negative_prompt),
+        "start": n("LoadImage", image=input_name(job, "start")),
+    }
+    fp_in: dict[str, Any] = {
+        "model": ["model", 0], "positive": _attach_camera_cond(g, p, ["pos", 0]), "negative": ["neg", 0], "vae": ["vae", 0],
+        "start_image": ["start", 0], "width": job.width, "height": job.height, "length": job.num_frames,
+        "fps": job.fps, "seed": job.seed, "steps": p.steps or 25, "cfg": 6.0 if p.cfg is None else p.cfg,
+        "context_window": p.context_window, "o1_vram_mode": True,
+    }
+    if job.frames and job.frames.end:
+        g["end"] = n("LoadImage", image=input_name(job, "end"))
+        fp_in["end_image"] = ["end", 0]
+    return g | {
+        "sample": n("FramePackLongShotSampler", **fp_in),
+        "decode": n("VAEDecode", samples=["sample", 0], vae=["vae", 0]),
+        "save": n("SaveImage", images=["decode", 0], filename_prefix=f"reelforge/{job.id}"),
+    }
 
 
 def _ltx(job: JobSpec, p: ComfyParams) -> dict:
@@ -322,7 +555,8 @@ class ComfyRemoteBackend(RenderBackend):
             if h := self._history(prompt_id):
                 if h.get("status", {}).get("status_str") == "error":
                     raise RunFailed(f"ComfyUI run {prompt_id} failed: {json.dumps(h['status'].get('messages', []))[-600:]}")
-                return h["outputs"]
+                outputs = h.get("outputs")
+                return outputs if isinstance(outputs, dict) else {}
             time.sleep(self.poll_s)
         raise BackendError(f"ComfyUI run {prompt_id} timed out; it may still finish on the server. Run the same command again to fetch it")
 
@@ -405,10 +639,12 @@ class ComfyRemoteBackend(RenderBackend):
         except BackendError as e:
             raise BackendError(f"{e}. {job.id} may have arrived all the same; run the same command again to look for it") from None
         refused = json.dumps(r["node_errors"])[:600] if r.get("node_errors") else ""
-        if refused and "prompt_id" not in r:
+        err = json.dumps(r["error"])[:600] if r.get("error") else ""
+        has_pid = isinstance(r.get("prompt_id"), str) and bool(r["prompt_id"].strip())
+        if (refused or err) and not has_pid:
             self._note(job, row, None)
-            raise BackendError(f"ComfyUI rejected the workflow: {refused}")
-        if not isinstance(r.get("prompt_id"), str):
+            raise BackendError(f"ComfyUI rejected the workflow: {refused or err}")
+        if not has_pid:
             raise BackendError(f"ComfyUI answered without a prompt_id; {job.id} may be in its queue all the same")
         row["prompt_id"] = r["prompt_id"]  # an older ComfyUI ignores ours
         if refused:
@@ -446,11 +682,23 @@ class ComfyRemoteBackend(RenderBackend):
         self.check(job)
         if not self.url:
             raise BackendError("set REELFORGE_COMFY_URL; plan() works offline")
-        return self.resume(job) or self._send(job, self._graph(job), [x for x in ("start", "end") if job.frames and getattr(job.frames, x)])
+        if done := self.resume(job):
+            return done
+        graph = self._graph(job)
+        if job.kind == "video" and job.refs and job.params.get("engine") == "vace":
+            uploaded: set[str] = set()
+            for ref in job.refs:
+                if (name := _ref_upload_name(ref)) not in uploaded:
+                    self._upload(ref.path, name)
+                    uploaded.add(name)
+        return self._send(job, graph, [x for x in ("start", "end") if job.frames and getattr(job.frames, x)])
 
     def _collect(self, job: JobSpec, prompt_id: str, outputs: dict) -> RenderResult:
         """Fetch the files of a finished run and make the clip."""
-        images = outputs["save"]["images"]
+        save_node = outputs.get("save") if isinstance(outputs, dict) else None
+        images = save_node.get("images") if isinstance(save_node, dict) else None
+        if not isinstance(images, list):
+            raise BackendError(f"ComfyUI run {prompt_id} finished without 'save' images output")
         want = job.num_frames if job.kind == "video" else 1
         if len(images) != want:
             raise BackendError(f"got {len(images)} frames, expected {want}")
@@ -461,10 +709,18 @@ class ComfyRemoteBackend(RenderBackend):
             f = folder / f"{i:05d}.png"  # our own name; the server's is never used as a path
             f.write_bytes(self._view(im))
             files.append(f)
-        out = files[0]
+        out, meta = files[0], {"prompt_id": prompt_id}
+        native_audio: Path | None = None
         if job.kind == "video":
+            audio_node = outputs.get("save_audio") if isinstance(outputs, dict) else None
+            audio_list = audio_node.get("audio") if isinstance(audio_node, dict) else None
+            if isinstance(audio_list, list) and audio_list and isinstance(audio_list[0], dict):
+                native_audio = folder / "native_audio.wav"
+                native_audio.write_bytes(self._view(audio_list[0]))
+                meta["native_audio"] = str(native_audio)
             out = self.out_dir / f"{job.id}.mp4"
-            with Encoder(out, job.width, job.height, job.fps) as enc:
+            enc_audio = native_audio if (native_audio and job.params.get("keep_native_audio")) else None
+            with Encoder(out, job.width, job.height, job.fps, audio=enc_audio) as enc:
                 for f in files:
                     im = read_image(f)
                     if im.shape[:2] != (job.height, job.width):
@@ -472,4 +728,4 @@ class ComfyRemoteBackend(RenderBackend):
                     enc.write(im.tobytes())
             if (got := probe(out)["frames"]) != want:
                 raise BackendError(f"encoded {got} frames, expected {want}")
-        return RenderResult(job_id=job.id, backend=self.name, status="succeeded", outputs=(out,), metadata={"prompt_id": prompt_id})
+        return RenderResult(job_id=job.id, backend=self.name, status="succeeded", outputs=(out,), metadata=meta)

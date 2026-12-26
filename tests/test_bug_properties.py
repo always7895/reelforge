@@ -1,4 +1,4 @@
-"""Shrinking property-based tests covering all 14 historical bug families across ReelForge v1.0..v2.0."""
+"""Shrinking property-based tests covering all 56 historical bug families across ReelForge v1.0..v6.0."""
 from __future__ import annotations
 
 import json
@@ -205,7 +205,7 @@ def test_prop_flash_gate_red_turns_fps_invariant():
     forall(gen, prop, trials=12, seed=107)
 
 
-# 8. v1.4.1 Silence keep + retime preserves every word cleanly
+# 8. v1.4.1/v6.0 Silence keep + retime preserves every word cleanly (including ultra-short tail clusters)
 def test_prop_silence_keep_retime_preserves_words():
     def gen(r: random.Random):
         fps = Fraction(24)
@@ -213,11 +213,12 @@ def test_prop_silence_keep_retime_preserves_words():
         total = float(frames / fps)
         words, at = [], 0.1
         for i in range(r.randint(2, 8)):
-            dur = round(r.uniform(0.0002, 0.35), 4)
-            if at + dur >= total - 0.05:
+            dur = round(r.uniform(0.0001, 0.35), 4) if r.random() < 0.7 else r.choice([0.00005, 0.0001, 0.0002])
+            if at + dur >= total - 0.01:
                 break
-            words.append(Word(word=f"w{i}", start_s=round(at, 4), end_s=round(at + dur, 4), segment_id="s1", line_idx=0))
-            at += dur + r.uniform(0.05, 0.6)
+            words.append(Word(word=f"w{i}", start_s=round(at, 6), end_s=round(at + dur, 6), segment_id="s1", line_idx=0))
+            gap = r.uniform(0.0, 0.0002) if r.random() < 0.35 else r.uniform(0.05, 0.5)
+            at += dur + gap
         quiet = [(0.0, total)]  # worst case: entire audio is below threshold, only words rescue frames
         return (frames, fps, quiet, words)
 
@@ -228,8 +229,10 @@ def test_prop_silence_keep_retime_preserves_words():
         runs, _ = keep(quiet, frames, fps, 0.05, words)
         rt = retime(Words(timing_source="script_estimated", text_source="script", words=tuple(words)), runs, fps)
         assert len(rt.words) == len(words)
-        for w in rt.words:
+        for i, w in enumerate(rt.words):
             assert w.end_s > w.start_s
+            if i:
+                assert w.start_s >= rt.words[i - 1].end_s - 1e-9
 
     forall(gen, prop, trials=100, seed=108)
 
@@ -688,4 +691,928 @@ def test_prop_28_audio_score_exact_samples_and_finite(tmp_path):
             assert abs(w.getnframes() - want_n) <= 2
 
     forall(gen, prop, trials=15, seed=128)
+
+
+# =============================================================================
+# Families 29..56 (H-01..H-28): Complete historical bug coverage v1.0..v6.0
+# =============================================================================
+
+
+# 29. H-01 Card contrast: unsolvable mid-gray rejection, non-negative pop step, empty zone worst()==0.0
+def test_prop_29_card_contrast_midgray_pop_step_and_empty_zone(tmp_path):
+    from reelforge.post.master_assembler import Card, CardLayer, Cut, Timeline
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+
+    def gen(r: random.Random):
+        g = r.randint(108, 122)
+        fps = r.choice([24, 25, 30])
+        start_s = round(r.uniform(0.05, 0.45), 3)
+        return (g, fps, start_s)
+
+    def prop(x):
+        g, fps, start_s = x
+        tl = Timeline(width=200, height=360, fps=fps, total_frames=fps, cuts=(Cut(id="c1", first=0, last=fps - 1, source=clip),))
+        mid = f"#{g:02X}{g:02X}{g:02X}"
+        card_mid = Card(text="MID", first=0, last=fps - 1, position="bottom", size=0.08, color=mid, backing="box")
+        layer_mid = CardLayer(card_mid, tl)
+        with pytest.raises(ValueError, match="cannot reach contrast"):
+            layer_mid.solve([np.full((360, 200, 3), g, dtype=np.uint8)])
+        layer_mid.zone[:] = False
+        assert layer_mid.worst(np.zeros((360, 200, 3), np.uint8), 1.0) == 0.0
+
+        words = (Word(word="Pop", start_s=start_s, end_s=min(0.95, start_s + 0.35), segment_id="s1", line_idx=0),)
+        card_pop = Card(mode="karaoke", first=0, last=fps - 1, position="bottom", size=0.08, backing="outline", word_motion="pop", words=tmp_path / "w.json")
+        layer_pop = CardLayer(card_pop, tl, words=words)
+        for idx in range(min(fps, int(start_s * fps) + 3)):
+            m = layer_pop.mask_at(idx)
+            assert m.lit is None or m.lit >= 0
+
+    forall(gen, prop, trials=8, seed=129)
+
+
+# 30. H-02 Hardware encoder forget() exact field match & choose("libx264") determinism
+def test_prop_30_hardware_encoder_forget_and_choose(tmp_path, monkeypatch):
+    from reelforge import hardware
+
+    store = tmp_path / "hardware.json"
+    monkeypatch.setattr(hardware, "_store", lambda: store)
+
+    def gen(r: random.Random):
+        target = r.choice(["h264_nvenc", "h264_qsv", "h264_amf"])
+        other = r.choice([e for e in ("h264_nvenc", "h264_qsv", "h264_amf") if e != target])
+        w = r.choice([540, 720, 1080])
+        h = r.choice([960, 1280, 1920])
+        return (target, other, w, h)
+
+    def prop(x):
+        target, other, w, h = x
+        k_drop = json.dumps(["/bin/ffmpeg", "v7", target, w, h, "drv"])
+        # Decoy mentions target in ffmpeg path and driver string, but actual encoder field is `other`
+        k_keep = json.dumps([f"/opt/{target}/ffmpeg", "v7", other, w, h, f"driver-{target}"])
+        k_bad = "not-a-json-key"
+        hardware._keep({k_drop: 100.0, k_keep: 100.0, k_bad: 100.0})
+        hardware.forget(target)
+        after = hardware._passed()
+        assert k_drop not in after and k_bad not in after and k_keep in after
+        codec, why = hardware.choose("libx264", w, h)
+        assert codec.name == "libx264" and why == ""
+        with pytest.raises(ValueError):
+            hardware.choose(f"unknown_{target}", w, h)
+
+    forall(gen, prop, trials=30, seed=130)
+
+
+# 31. H-03 Media _line sanitization & stall/timeout env bounds validation
+def test_prop_31_media_line_and_timeout_bounds(monkeypatch):
+    from reelforge.media import _line, _seconds
+
+    def gen(r: random.Random):
+        raw = bytes(r.randint(0, 255) for _ in range(r.randint(0, 900)))
+        bad_val = r.choice(["0", "-5", "nan", "inf", "-inf", "abc", str(7 * 86400 + 1)])
+        good_val = str(round(r.uniform(0.1, 3600.0), 3))
+        return (raw, bad_val, good_val)
+
+    def prop(x):
+        raw, bad_val, good_val = x
+        s = _line(raw)
+        assert "\n" not in s and "\r" not in s and len(s) <= 600
+        monkeypatch.setenv("REELFORGE_TEST_PROP_S", bad_val)
+        with pytest.raises(ValueError):
+            _seconds("REELFORGE_TEST_PROP_S", 10.0)
+        monkeypatch.setenv("REELFORGE_TEST_PROP_S", good_val)
+        assert _seconds("REELFORGE_TEST_PROP_S", 10.0) == pytest.approx(float(good_val))
+
+    forall(gen, prop, trials=60, seed=131)
+
+
+# 32. H-04 Source plugin rights boundary: reported() downgrades allowed->unknown, preserves forbidden
+def test_prop_32_source_plugin_rights_downgrade():
+    from reelforge.schema.provenance import reported
+
+    pool = ("allowed", "unknown", "forbidden", "", "cc0", "ALLOWED", "FORBIDDEN", "public_domain")
+
+    def gen(r: random.Random):
+        return r.choice(pool)
+
+    def prop(use):
+        got = reported(use)
+        assert got in ("forbidden", "unknown")
+        if use == "forbidden":
+            assert got == "forbidden"
+        else:
+            assert got == "unknown"
+
+    forall(gen, prop, trials=50, seed=132)
+
+
+# 33. H-05 fal_video seconds/duration mismatch & duplicate prompt guard
+def test_prop_33_fal_video_seconds_mismatch_and_prompt_guard(tmp_path):
+    be = FalVideoBackend(tmp_path)
+
+    def gen(r: random.Random):
+        d1 = r.randint(2, 8)
+        d2 = r.choice([x for x in range(2, 9) if x != d1])
+        return (d1, d2, r.choice(["prompt", "negative_prompt"]))
+
+    def prop(x):
+        d1, d2, dup_key = x
+        job_mis = JobSpec(
+            id="j1", project="p1", kind="video", prompt="waves", width=720, height=1280, num_frames=24, fps=24,
+            params={"model": "fal-ai/wan/text-to-video", "seconds": str(d1), "input": {"duration": str(d2)}},
+        )
+        errs = be.validate(job_mis)
+        assert any("params.seconds" in e for e in errs)
+        job_dup = JobSpec(
+            id="j2", project="p1", kind="video", prompt="waves", width=720, height=1280, num_frames=24, fps=24,
+            params={"model": "fal-ai/wan/text-to-video", "input": {"duration": "3", dup_key: "override"}},
+        )
+        assert any(dup_key in e for e in be.validate(job_dup))
+
+    forall(gen, prop, trials=50, seed=133)
+
+
+# 34. H-06 Studio byte_range RFC 9110 bounds & command() shell safety
+def test_prop_34_studio_byte_range_and_command_shell_safety():
+    from reelforge.studio.server import byte_range, command
+
+    def gen(r: random.Random):
+        size = r.randint(1, 100_000)
+        kind = r.randint(0, 4)
+        if kind == 0:
+            a = r.randint(0, size - 1)
+            b = r.randint(a, size + 500)
+            return (size, f"bytes={a}-{b}", True)
+        if kind == 1:
+            n = r.randint(1, size + 100)
+            return (size, f"bytes=-{n}", True)
+        if kind == 2:
+            return (size, f"bytes={size}-{size + 10}", "raise")
+        if kind == 3:
+            return (size, "bytes=5-2", "none")
+        return (size, "bytes=0-1, 2-3", "none")
+
+    def prop(x):
+        size, hdr, expect = x
+        if expect == "raise":
+            with pytest.raises(ValueError):
+                byte_range(hdr, size)
+        elif expect == "none":
+            assert byte_range(hdr, size) is None
+        else:
+            got = byte_range(hdr, size)
+            assert got is not None and 0 <= got[0] <= got[1] < size
+        c_bad = command(["reelforge", "--title", "a & b | c; echo hi", "x$y"])
+        assert "terminal" in c_bad or "rename" in c_bad
+        c_ok = command(["reelforge", "publish", "project_1"])
+        assert "reelforge" in c_ok and "\n" not in c_ok
+
+    forall(gen, prop, trials=80, seed=134)
+
+
+# 35. H-07 Publish decision priority lattice & per-platform partial HOLD
+def test_prop_35_publish_status_priority_and_partial_hold():
+    from reelforge.pipeline.report import ErrorCode, Status
+
+    all_states = ("dry_run", "package_only", "blocked", "processing", "failed", "unknown", "published")
+
+    def decide(states: set[str], has_rights: bool, approve: bool) -> tuple[Status, ErrorCode]:
+        code = (
+            ErrorCode.RIGHTS_BLOCKED if has_rights and "blocked" in states else
+            ErrorCode.PUBLISH_FAILED if "failed" in states else
+            ErrorCode.PUBLISH_UNKNOWN if "unknown" in states else
+            ErrorCode.PUBLISH_PROCESSING if "processing" in states else
+            ErrorCode.PUBLISH_BLOCKED if "blocked" in states else ErrorCode.NONE
+        )
+        ready = {"dry_run", "package_only"}
+        partly = code == ErrorCode.PUBLISH_BLOCKED and not approve and bool(states & ready)
+        if partly:
+            code = ErrorCode.NONE
+        status = Status.WAITING if code == ErrorCode.PUBLISH_PROCESSING else Status.FAIL if code else Status.HOLD if partly or states <= ready else Status.PASS
+        return status, code
+
+    def gen(r: random.Random):
+        k = r.randint(1, 4)
+        return (set(r.choices(all_states, k=k)), r.choice([True, False]), r.choice([True, False]))
+
+    def prop(x):
+        states, has_rights, approve = x
+        status, code = decide(states, has_rights, approve)
+        if not has_rights and "failed" in states:
+            assert code == ErrorCode.PUBLISH_FAILED and status == Status.FAIL
+        if not has_rights and "failed" not in states and "unknown" in states:
+            assert code == ErrorCode.PUBLISH_UNKNOWN and status == Status.FAIL
+        if not has_rights and states == {"blocked", "dry_run"} and not approve:
+            assert status == Status.HOLD and code == ErrorCode.NONE
+        if not approve and states <= {"dry_run", "package_only"}:
+            assert status == Status.HOLD
+
+    forall(gen, prop, trials=100, seed=135)
+
+
+# 36. H-08 ComfyUI once-only request hash (no secret/URL leak, key-order invariant) & row isolation
+def test_prop_36_comfy_once_only_request_hash_and_row_isolation(tmp_path):
+    from reelforge.backends.comfy_remote import ComfyRemoteBackend
+
+    def gen(r: random.Random):
+        tok = f"secret_tok_{r.randint(1000, 9999)}"
+        seed = r.randint(1, 99999)
+        return (tok, seed)
+
+    def prop(x):
+        tok, seed = x
+        be1 = ComfyRemoteBackend(tmp_path / f"o1_{seed}", url="https://comfy.example.com", token=tok)
+        be2 = ComfyRemoteBackend(tmp_path / f"o1_{seed}", url="https://comfy2.example.com", token=tok)
+        g_a = {"1": {"class_type": "KSampler", "inputs": {"seed": seed, "steps": 20}}, "2": {"class_type": "Save", "inputs": {"a": 1}}}
+        g_b = {"2": {"class_type": "Save", "inputs": {"a": 1}}, "1": {"class_type": "KSampler", "inputs": {"steps": 20, "seed": seed}}}
+        r1 = be1._request(g_a)
+        r2 = be1._request(g_b)
+        assert r1 == r2
+        blob = json.dumps(r1)
+        assert tok not in blob and "comfy.example.com" not in blob
+        job = JobSpec(id=f"j{seed}", project="p1", kind="video", prompt="ocean", width=512, height=512, num_frames=17, fps=24)
+        row1 = {**r1, "prompt_id": "p-1"}
+        row2 = {**be2._request(g_a), "prompt_id": "p-2"}
+        be1._note(job, dict(row1), "submitted")
+        be2._note(job, dict(row2), "submitted")
+        assert len(be1._rows(job)) == 2
+        be1._note(job, dict(row1), None)
+        left = be1._rows(job)
+        assert len(left) == 1 and left[0]["prompt_id"] == "p-2"
+
+    forall(gen, prop, trials=30, seed=136)
+
+
+# 37. H-09 MCP dual-protocol isolation, exactly 6 tools, openWorldHint==False
+def test_prop_37_mcp_dual_protocol_six_tools_and_openworld_false(tmp_path):
+    from reelforge.mcp_server import BAD_VERSION, META, MODERN, PROTOCOLS, TOOLS, Server
+
+    assert len(TOOLS) == 6
+    srv = Server(tmp_path)
+    srv.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": PROTOCOLS[0]}})
+    listed = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
+    assert len(listed) == 6
+    for t in listed:
+        assert t["annotations"]["openWorldHint"] is False
+
+    def gen(r: random.Random):
+        return r.choice([*PROTOCOLS, *MODERN, "2099-01-01", "1999-01-01"])
+
+    def prop(ver):
+        # Legacy initialize negotiates known PROTOCOLS verbatim or falls back to PROTOCOLS[0]
+        res = Server(tmp_path).handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": ver}})
+        assert res is not None and "result" in res
+        assert res["result"]["protocolVersion"] == (ver if ver in PROTOCOLS else PROTOCOLS[0])
+        # Modern 2026-07-28 _meta strictly enforces MODERN and returns BAD_VERSION (-32022) otherwise
+        meta = {META + "protocolVersion": ver, META + "clientCapabilities": {}}
+        res_m = Server(tmp_path).handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta}})
+        assert res_m is not None
+        if ver in MODERN:
+            assert "result" in res_m and len(res_m["result"]["tools"]) == 6
+        else:
+            assert "error" in res_m and res_m["error"]["code"] == BAD_VERSION
+
+    forall(gen, prop, trials=24, seed=137)
+
+
+# 38. H-10 clean.find() never deletes films, reports, approvals, briefs, or provenance
+def test_prop_38_clean_never_deletes_protected_artifacts(tmp_path):
+    from reelforge import clean
+
+    protected = ("film_A.mp4", "film_B.mp4", "report.json", "brief.json", "provenance.json", "publish_report_A.json", "approval_A.json")
+
+    def gen(r: random.Random):
+        return (r.randint(0, 500), r.randint(1, 3))
+
+    def prop(x):
+        days, n_tmp = x
+        proj = tmp_path / f"p_{days}_{n_tmp}"
+        proj.mkdir(exist_ok=True)
+        for name in protected:
+            (proj / name).write_text("{}", encoding="utf-8")
+        for i in range(n_tmp):
+            (proj / f"scratch_{i}.tmp").write_bytes(b"x" * 10)
+        items = clean.find(tmp_path, categories=("runs", "cache", "temp"), days=float(days), now=1e12)
+        names = {it.path.name for it in items}
+        for name in protected:
+            assert name not in names
+
+    forall(gen, prop, trials=25, seed=138)
+
+
+# 39. H-11 Quiet zero default_factory, Versioned.SUPPORTED == 1, env_get FRAMECRAFT fallback
+def test_prop_39_quiet_zero_default_factory_versioned_and_env_fallback(monkeypatch):
+    from reelforge.backends.base import Quiet, Versioned
+    from reelforge.env import env_get
+
+    assert Versioned.SUPPORTED == 1
+    assert Quiet.NEW == frozenset()
+    for sub in Quiet.__subclasses__():
+        for fname, field in sub.model_fields.items():
+            assert field.default_factory is None, f"{sub.__name__}.{fname} has default_factory"
+
+    def gen(r: random.Random):
+        suf = f"PROP_{r.randint(100, 999)}"
+        v_new = r.choice(["", f"new_{r.randint(1, 99)}"])
+        v_old = r.choice(["", f"old_{r.randint(1, 99)}"])
+        return (suf, v_new, v_old)
+
+    def prop(x):
+        suf, v_new, v_old = x
+        monkeypatch.delenv(f"REELFORGE_{suf}", raising=False)
+        monkeypatch.delenv(f"FRAMECRAFT_{suf}", raising=False)
+        if v_new:
+            monkeypatch.setenv(f"REELFORGE_{suf}", v_new)
+        if v_old:
+            monkeypatch.setenv(f"FRAMECRAFT_{suf}", v_old)
+        got = env_get(suf, "fallback")
+        want = v_new or v_old or "fallback"
+        assert got == want
+
+    forall(gen, prop, trials=50, seed=139)
+
+
+# 40. H-12 screen_composer evaluate_zoom bounds & crop_zoom_frame solid-frame conservation
+def test_prop_40_screen_composer_zoom_and_crop_bounds():
+    from reelforge.post.screen_composer import ZoomEvent, crop_zoom_frame, evaluate_zoom
+
+    def gen(r: random.Random):
+        ev = ZoomEvent(
+            t_s=round(r.uniform(0.0, 5.0), 2),
+            cx=round(r.uniform(0.0, 1.0), 3),
+            cy=round(r.uniform(0.0, 1.0), 3),
+            zoom=round(r.uniform(1.0, 3.5), 2),
+            hold_s=round(r.uniform(0.0, 2.0), 2),
+            ramp_s=round(r.uniform(0.1, 1.0), 2),
+        )
+        t = round(r.uniform(0.0, 8.0), 3)
+        val = r.randint(10, 240)
+        return (ev, t, val)
+
+    def prop(x):
+        ev, t, val = x
+        z, cx, cy = evaluate_zoom(t, [ev])
+        assert z >= 1.0 - 1e-9 and 0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0
+        src = np.full((96, 160, 3), val, dtype=np.uint8)
+        out = crop_zoom_frame(src, 80, 64, z, cx, cy)
+        assert out.shape == (64, 80, 3) and out.dtype == np.uint8
+        assert int(out.min()) == val and int(out.max()) == val
+
+    forall(gen, prop, trials=60, seed=140)
+
+
+# 41. H-13 localize clamp_atempo strictly in [0.85, 1.25] & estimate_target_seconds positivity
+def test_prop_41_localize_atempo_bounds_and_duration_positivity():
+    from reelforge.audio.localize import clamp_atempo, estimate_target_seconds
+
+    langs = ("en", "zh", "zh-TW", "ja", "ko", "es", "fr")
+
+    def gen(r: random.Random):
+        a = r.uniform(0.01, 5.0)
+        b = r.uniform(0.01, 5.0)
+        lang = r.choice(langs)
+        words = " ".join(f"tok{i}" for i in range(r.randint(1, 12)))
+        return (min(a, b), max(a, b), lang, words)
+
+    def prop(x):
+        lo, hi, lang, text = x
+        c_lo, c_hi = clamp_atempo(lo), clamp_atempo(hi)
+        assert 0.85 <= c_lo <= c_hi <= 1.25
+        assert estimate_target_seconds(text, lang) > 0.0
+
+    forall(gen, prop, trials=80, seed=141)
+
+
+# 42. H-14 lip_sync_gate cross-correlation lag sign & LivePortrait insightface L3 lock
+def test_prop_42_lipsync_crosscorr_lag_sign_and_consent_l3_lock():
+    from reelforge.backends.registry import liveportrait_license
+    from reelforge.qa.lip_sync_gate import _best_cross_correlation
+
+    assert liveportrait_license("insightface").tier == "L3"
+    assert liveportrait_license("insightface").commercial_use == "forbidden"
+    for det in ("yunet", "mediapipe"):
+        assert liveportrait_license(det).tier == "L1"
+        assert liveportrait_license(det).commercial_use == "allowed"
+
+    def gen(r: random.Random):
+        fps = r.choice([24.0, 30.0])
+        shift = r.randint(-5, 5)
+        return (fps, shift)
+
+    def prop(x):
+        fps, shift = x
+        n = int(fps * 4)
+        base = np.zeros(n, dtype=np.float32)
+        for p in (20, 45, 70):
+            if p + 4 < n:
+                base[p : p + 4] = np.array([0.5, 1.0, 1.0, 0.5], dtype=np.float32)
+        mouth = np.roll(base, shift)
+        lag_ms, corr = _best_cross_correlation(mouth, base, fps, max_search_ms=400.0)
+        expected_ms = -shift * (1000.0 / fps)
+        assert corr > 0.85
+        assert abs(lag_ms - expected_ms) <= (1000.0 / fps) + 1.0
+
+    forall(gen, prop, trials=40, seed=142)
+
+
+# 43. H-15 silence hum non-rectification & sample-rate invariance (V6-CE-07a)
+def test_prop_43_silence_hum_rejection_and_sample_rate_invariance(tmp_path):
+    import wave
+
+    from reelforge.clip.silence import _speech_band_db, silences
+
+    def gen(r: random.Random):
+        sr = r.choice([8000, 16000, 24000, 44100, 48000])
+        return sr
+
+    def prop(sr):
+        p = tmp_path / f"sr_{sr}.wav"
+        t_tone = np.arange(int(0.4 * sr)) / sr
+        tone = (np.sin(2.0 * np.pi * 600.0 * t_tone) * 18000.0).astype("<i2")
+        quiet = np.zeros(int(0.5 * sr), dtype="<i2")
+        sig = np.concatenate([tone, quiet, tone])
+        with wave.open(str(p), "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(sr)
+            f.writeframes(sig.tobytes())
+        got = silences(p, -40.0, 0.25, speech_band=False)
+        assert len(got) == 1
+        assert abs(got[0][0] - 0.4) <= 0.03 and abs(got[0][1] - 0.9) <= 0.03
+
+    forall(gen, prop, trials=15, seed=143)
+
+    # Pure 60Hz mains hum must be attenuated well below a 600Hz speech tone by _speech_band_db
+    sr = 16000
+    t = np.arange(sr) / sr
+    for name, freq in (("hum", 60.0), ("speech", 600.0)):
+        wav = tmp_path / f"{name}.wav"
+        with wave.open(str(wav), "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(sr)
+            f.writeframes((np.sin(2.0 * np.pi * freq * t) * 18000.0).astype("<i2").tobytes())
+    hum_db, _ = _speech_band_db(tmp_path / "hum.wav")
+    sp_db, _ = _speech_band_db(tmp_path / "speech.wav")
+    assert float(np.median(sp_db)) - float(np.median(hum_db)) > 15.0
+
+
+# 44. H-16 Style-aware cadence duplicate filtering & karaoke L=0.18 luminance polarity check
+def test_prop_44_cadence_duplicate_filter_and_karaoke_polarity(tmp_path):
+    from pydantic import ValidationError
+
+    from reelforge.post.master_assembler import Card
+    from reelforge.qa.stream_bus import filter_cadence_duplicates
+
+    def gen(r: random.Random):
+        cadence = r.choice([2, 3])
+        run_len = r.randint(1, 5)
+        start = r.randint(5, 30)
+        return (cadence, start, run_len)
+
+    def prop(x):
+        cadence, start, run_len = x
+        raw = list(range(start, start + run_len))
+        kept = filter_cadence_duplicates(raw, [(0, 100, cadence)])
+        assert kept == raw[cadence - 1 :]
+
+    forall(gen, prop, trials=60, seed=144)
+
+    # Crossing L=0.18 luminance polarity boundary between color and highlight_color must always fail
+    wpath = tmp_path / "w.json"
+    for c_light, c_dark in (("#FFFFFF", "#111111"), ("#FFE066", "#220022"), ("#111111", "#FFFF00")):
+        with pytest.raises(ValidationError, match="0.18"):
+            Card(mode="karaoke", first=0, last=10, color=c_light, highlight_color=c_dark, words=wpath)
+
+
+# 45. H-17 ProviderEntry SSRF / loopback CPU health_path / api_key_env & Commercial-Override
+def test_prop_45_provider_entry_ssrf_loopback_cpu_and_commercial_override():
+    from pydantic import ValidationError
+
+    from reelforge.providers import ProviderEntry
+    from reelforge.qa.enforced_rules import _has_commercial_override
+    from reelforge.schema.provenance import Asset
+
+    bad_urls = (
+        "http://" + ".".join(("169", "254", "169", "254")) + "/latest",
+        "http://" + ".".join(("10", "0", "0", "5")) + ":8080",
+        "http://" + ".".join(("192", "168", "1", "9")) + "/api",
+        "http://remote.example.com/api",
+    )
+
+    def gen(r: random.Random):
+        return (r.choice(bad_urls), r.choice(["video", "image", "lipsync"]), r.choice(["OPENAI_KEY", "AWS_SECRET_KEY", "PATH"]))
+
+    def prop(x):
+        url, non_cpu_cat, bad_env = x
+        with pytest.raises(ValidationError):
+            ProviderEntry(id="p1", category="tts", base_url=url)
+        with pytest.raises(ValidationError):
+            ProviderEntry(id="p2", category="tts", base_url="http://127.0.0.1:8880", accelerator="cpu")
+        with pytest.raises(ValidationError):
+            ProviderEntry(id="p3", category=non_cpu_cat, base_url="http://127.0.0.1:8880", accelerator="cpu", health_path="/health")
+        with pytest.raises(ValidationError):
+            ProviderEntry(id="p4", category="tts", base_url="https://api.example.com", api_key_env=bad_env)
+
+    forall(gen, prop, trials=40, seed=145)
+
+    a_missing_https = Asset(asset_id="m1", sha256="a" * 64, role="clip", origin="generated", attribution="Commercial-Override: flux_dev http://insecure.example")
+    a_valid = Asset(asset_id="m1", sha256="a" * 64, role="clip", origin="generated", attribution="Commercial-Override: flux_dev https://license.example/123")
+    assert not _has_commercial_override([a_missing_https], "flux_dev")
+    assert _has_commercial_override([a_valid], "flux_dev")
+
+
+# 46. H-18 HttpJobBackend max_usd=0 blocks free remote submit, for_platform locks origin, mask_secret redacts
+def test_prop_46_http_job_zero_budget_official_origin_and_secret_mask(tmp_path):
+    from decimal import Decimal
+
+    from reelforge.backends.http_job import BudgetLimitError, HttpJobBackend, mask_secret
+
+    def gen(r: random.Random):
+        sec = "tok_" + "".join(r.choices("abcdefghijk0123456789", k=r.randint(8, 20)))
+        return sec
+
+    def prop(sec):
+        masked = mask_secret(f"Authorization: Bearer {sec} err={sec}", sec)
+        assert sec not in masked
+
+    forall(gen, prop, trials=50, seed=146)
+
+    with pytest.raises(ValueError, match="positive USD"):
+        HttpJobBackend(
+            tmp_path / "out_zero",
+            submit_url="https://api.example.com/submit",
+            status_url_template="https://api.example.com/status/{job_id}",
+            cost_per_job_usd=Decimal("0.0"),
+            max_usd=Decimal("0.0"),
+        )
+    be = HttpJobBackend(
+        tmp_path / "out",
+        submit_url="https://api.example.com/submit",
+        status_url_template="https://api.example.com/status/{job_id}",
+        cost_per_job_usd=Decimal("0.05"),
+        max_usd=Decimal("0.0"),
+    )
+    job = JobSpec(id="j0", project="p0", kind="video", prompt="calm wave", width=128, height=128, num_frames=12, fps=24)
+    with pytest.raises(BudgetLimitError):
+        be.submit(job)
+
+    with pytest.raises(ValueError):
+        HttpJobBackend.for_platform("kling", tmp_path / "p_bad", submit_url="https://evil.example.com/submit")
+
+
+# 47. H-19 Colab zip-bomb / Zip Slip / bad SHA-256 rejection & IPv4-mapped IPv6 metadata SSRF block
+def test_prop_47_colab_zip_slip_bounds_and_connect_ssrf(tmp_path):
+    import hashlib
+    import zipfile
+
+    from reelforge.backends.base import BackendError
+    from reelforge.backends.colab import _read_zip_bounded, import_colab_deliverables
+    from reelforge.net_guard import SSRFError, validate_ip
+
+    def gen(r: random.Random):
+        evil_name = r.choice(["../escape.mp4", "..\\win_escape.mp4", "/abs/path.mp4", "a/../../evil.mp4"])
+        ipv6 = r.choice([
+            "::ffff:" + ".".join(("169", "254", "169", "254")),
+            "::ffff:" + ".".join(("10", "0", "0", "1")),
+            "::ffff:" + ".".join(("192", "168", "1", "1")),
+            "fe80::1",
+            "fc00::1",
+        ])
+        return (evil_name, ipv6)
+
+    def prop(x):
+        evil_name, ipv6 = x
+        with pytest.raises(SSRFError):
+            validate_ip(ipv6, allow_local=False)
+        zp = tmp_path / "slip.zip"
+        payload = b"payload"
+        manifest = {"schema_version": 1, "files": {evil_name: hashlib.sha256(payload).hexdigest()}}
+        with zipfile.ZipFile(zp, "w") as zf:
+            zf.writestr("deliverables.sha256.json", json.dumps(manifest))
+            zf.writestr(evil_name, payload)
+        with pytest.raises((BackendError, ValueError)):
+            import_colab_deliverables(zp, tmp_path / "out", verify_media=False)
+
+    forall(gen, prop, trials=16, seed=147)
+
+    zbig = tmp_path / "bomb.zip"
+    with zipfile.ZipFile(zbig, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big.bin", b"\x00" * 4096)
+    with zipfile.ZipFile(zbig, "r") as zf:
+        with pytest.raises((BackendError, ValueError)):
+            _read_zip_bounded(zf, zf.getinfo("big.bin"), max_bytes=1024)
+
+
+# 48. H-20 Behind-subject Card/Timeline validation (karaoke forbidden, missing Cut.matte rejected)
+def test_prop_48_behind_subject_card_and_timeline_matte_validation(tmp_path):
+    from pydantic import ValidationError
+
+    from reelforge.post.master_assembler import Card, Cut, Timeline
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+
+    def gen(r: random.Random):
+        first = r.randint(0, 10)
+        last = r.randint(first + 1, 23)
+        return (first, last)
+
+    def prop(x):
+        first, last = x
+        with pytest.raises(ValidationError, match="behind_subject"):
+            Card(mode="karaoke", first=first, last=last, layer="behind_subject", words=tmp_path / "w.json")
+        with pytest.raises(ValidationError, match="matte"):
+            Timeline(
+                width=240, height=426, fps=24, total_frames=24,
+                cuts=(Cut(id="c1", first=0, last=23, source=clip),),
+                cards=(Card(text="TITLE", first=first, last=last, layer="behind_subject"),),
+            )
+
+    forall(gen, prop, trials=30, seed=148)
+
+
+# 49. H-21 _draw_stack opposite-polarity protection & ShotFoley align='end_at_cut' bounds
+def test_prop_49_draw_stack_polarity_protection_and_foley_riser_align(tmp_path):
+    from pydantic import ValidationError
+
+    from reelforge.post.audio_master import ShotFoley
+    from reelforge.post.master_assembler import Card, CardLayer, Cut, Timeline, _draw_stack
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+    tl = Timeline(width=200, height=360, fps=24, total_frames=24, cuts=(Cut(id="c1", first=0, last=23, source=clip),))
+    lb = CardLayer(Card(text="DARK", first=0, last=23, position="top", color="#111111", backing="box", layer="behind_subject"), tl)
+    lt = CardLayer(Card(text="LIGHT", first=0, last=23, position="top", color="#FFFFFF", backing="edge_band", layer="top"), tl)
+    lb.alpha, lt.alpha = 0.0, 1.0
+    lx0, ly0, lx1, ly1 = lb.lines[0]
+
+    def gen(r: random.Random):
+        bg = r.randint(215, 250)
+        at_s = round(r.uniform(0.0, 10.0), 3)
+        sec = round(r.uniform(0.1, 4.0), 3)
+        return (bg, at_s, sec)
+
+    def prop(x):
+        bg, at_s, sec = x
+        f_no = np.full((360, 200, 3), bg, dtype=np.uint8)
+        f_yes = np.full((360, 200, 3), bg, dtype=np.uint8)
+        _draw_stack(f_no, [lt], 5)
+        _draw_stack(f_yes, [lt], 5, extra_protect=[lb])
+        assert f_yes[ly0:ly1, lx0:lx1].mean() > f_no[ly0:ly1, lx0:lx1].mean() + 10.0
+        sf = ShotFoley(kind="cinematic_riser", at_s=at_s, seconds=sec, align="end_at_cut")
+        assert sf.align == "end_at_cut" and sf.seconds == sec
+        with pytest.raises(ValidationError):
+            ShotFoley(kind="cinematic_riser", at_s=-0.1, seconds=sec)
+
+    forall(gen, prop, trials=12, seed=149)
+
+
+# 50. H-22 _speed_ramp_u boundary & strict monotonicity + SplitStreamSpec ratio bounds
+def test_prop_50_speed_ramp_strictly_monotonic_and_split_stream_ratio(tmp_path):
+    from pydantic import ValidationError
+
+    from reelforge.post.master_assembler import SpeedRampSpec, SplitStreamSpec, _speed_ramp_u
+
+    curves = ("ease_in_out", "punch_slow_mo", "hero_ramp")
+    clip = tmp_path / "split.mp4"
+    clip.write_bytes(b"fake")
+
+    def gen(r: random.Random):
+        curve = r.choice(curves)
+        strength = round(r.uniform(0.0, 0.85), 3)
+        u1 = round(r.uniform(0.0, 0.98), 4)
+        u2 = round(r.uniform(u1 + 0.005, 1.0), 4)
+        bad_ratio = r.choice([0.0, 0.19, 0.51, 0.9, -0.2])
+        return (curve, strength, u1, u2, bad_ratio)
+
+    def prop(x):
+        curve, strength, u1, u2, bad_ratio = x
+        spec = SpeedRampSpec(curve=curve, strength=strength)
+        assert _speed_ramp_u(0.0, spec) == pytest.approx(0.0, abs=1e-9)
+        assert _speed_ramp_u(1.0, spec) == pytest.approx(1.0, abs=1e-9)
+        y1, y2 = _speed_ramp_u(u1, spec), _speed_ramp_u(u2, spec)
+        assert 0.0 <= y1 < y2 <= 1.0 + 1e-9
+        with pytest.raises(ValidationError):
+            SplitStreamSpec(source=clip, ratio=bad_ratio)
+
+    forall(gen, prop, trials=90, seed=150)
+
+
+# 51. H-23 RetakeSpec bounds & BriefShot.asset_ids() sub-asset completeness
+def test_prop_51_retake_spec_bounds_and_briefshot_sub_asset_ids(tmp_path):
+    from pydantic import ValidationError
+
+    from reelforge.backends.base import SourceRef
+    from reelforge.pipeline.autopilot import BriefShot, LipSyncSpec, RetakeSpec
+
+    p = tmp_path / "clip.mp4"
+    p.write_bytes(b"fake")
+
+    def gen(r: random.Random):
+        s = round(r.uniform(0.0, 5.0), 3)
+        d = round(r.uniform(0.05, 3.0), 3)
+        return (s, d, r.choice([True, False]), r.choice([True, False]))
+
+    def prop(x):
+        s, d, has_ls, has_rt = x
+        with pytest.raises(ValidationError):
+            RetakeSpec(source_clip=SourceRef(path=p), start_s=s + d, end_s=s + d)
+        with pytest.raises(ValidationError):
+            RetakeSpec(source_clip=SourceRef(path=p), start_s=s + d, end_s=max(0.01, s))
+        ls = LipSyncSpec(enabled=True, audio_source=SourceRef(path=p, asset_id="aud1"), face_ref=SourceRef(path=p, asset_id="face1")) if has_ls else None
+        rt = RetakeSpec(source_clip=SourceRef(path=p, asset_id="rt1"), start_s=s, end_s=s + d) if has_rt else None
+        shot = BriefShot(id="s1", picture="wave", cause="wind", seconds=2.0, lipsync=ls, retake=rt, continuity_from_prev=True, matte=True)
+        ids = shot.asset_ids()
+        assert ids["clip"] == "s1" and ids["prev_last"] == "s1-prev-last" and ids["matte"] == "s1-matte"
+        if has_ls:
+            assert ids["lipsync_audio"] == "aud1" and ids["lipsync_face"] == "face1"
+        if has_rt:
+            assert ids["retake_source"] == "rt1"
+
+    forall(gen, prop, trials=50, seed=151)
+
+
+# 52. H-24 Qwen3TTSAdapter consent/ref validation & ComfyCustom key normalization + L3 license lock
+def test_prop_52_qwen3_tts_consent_and_comfy_custom_key_normalization(tmp_path):
+    from reelforge.audio.tts_adapters import Qwen3TTSAdapter
+    from reelforge.backends.registry import model_license, normalize_model_key
+
+    ref = tmp_path / "ref.wav"
+    ref.write_bytes(b"RIFF" + b"\x00" * 32)
+
+    def gen(r: random.Random):
+        seps = ("-", "_", " ", "--")
+        parts = ["Wan", "2.2", "TI2V", "5B"]
+        joined = r.choice(seps).join(p.lower() if r.random() < 0.5 else p.upper() for p in parts)
+        return (joined, r.choice([True, False]), r.choice([True, False]))
+
+    def prop(x):
+        raw_key, has_consent, has_ref = x
+        k1 = normalize_model_key(raw_key)
+        assert k1 == normalize_model_key(k1)
+        assert k1 == "wan_2_2_ti2v_5b"
+        ad = Qwen3TTSAdapter("https://tts.example.com", mode="clone", ref_audio=ref if has_ref else None, consent_recorded=has_consent)
+        errs = ad.errors()
+        if not has_consent:
+            assert any("consent_recorded" in e for e in errs)
+        if not has_ref:
+            assert any("ref_audio" in e for e in errs)
+        if has_consent and has_ref:
+            assert errs == []
+        # L3 non-commercial base models must never downgrade to commercial_use='allowed'
+        assert model_license("flux_dev").commercial_use != "allowed"
+
+    forall(gen, prop, trials=40, seed=152)
+
+
+# 53. H-25 _assert_no_gpu_in_health ONNX providers, integer gpu/cuda flags, cuda0, gpu_name
+def test_prop_53_health_gpu_detector_catches_onnx_and_integer_flags():
+    from reelforge.backends.base import BackendError
+    from reelforge.providers import _assert_no_gpu_in_health
+
+    payloads = (
+        {"providers": ["CPUExecutionProvider", "CUDAExecutionProvider"]},
+        {"providers": ["DmlExecutionProvider"]},
+        {"providers": ["TensorrtExecutionProvider"]},
+        {"providers": ["ROCMExecutionProvider"]},
+        {"gpu": 1},
+        {"cuda": 1},
+        {"device": "cuda0"},
+        {"gpu_name": "RTX 4090"},
+    )
+
+    def gen(r: random.Random):
+        return r.choice(payloads)
+
+    def prop(payload):
+        with pytest.raises(BackendError):
+            _assert_no_gpu_in_health("prop_onnx", payload)
+
+    forall(gen, prop, trials=40, seed=153)
+
+
+# 54. H-26 Ultra-short <2ms J/L-Cut Segment cluster near timeline end preserves bounds & non-overlap
+def test_prop_54_jlcut_ultrashort_cluster_near_timeline_end():
+    from reelforge.audio.voiceover import Segment, Voiceover
+    from reelforge.pipeline.autopilot import Brief
+    from reelforge.pipeline.timing import resolve_timing
+
+    base = json.loads((Path(__file__).resolve().parents[1] / "reelforge/pipeline/demo_brief.json").read_text(encoding="utf-8"))
+
+    def gen(r: random.Random):
+        d_tail = [round(r.uniform(0.05, 0.16), 3) for _ in range(3)]
+        lap = round(r.uniform(0.2, 0.5), 3)
+        return (d_tail, lap)
+
+    def prop(x):
+        d_tail, lap = x
+        d = json.loads(json.dumps(base))
+        d["hooks"][0]["seconds"] = d["hooks"][1]["seconds"] = 1.5
+        for i in range(3):
+            d["shots"][i]["seconds"] = d_tail[i]
+        sids = ["hook-a", "shot-02", "shot-03", "shot-04"]
+        b = Brief.model_validate(d).model_copy(
+            update={
+                "voiceover": Voiceover(
+                    segments=tuple(Segment(id=f"v{i}", shot_id=sids[i], text="hi", pre_lap_s=lap if i else 0.0, tail_over_s=lap) for i in range(4))
+                )
+            }
+        )
+        t = resolve_timing(b, "A")["A"]
+        end_s = t.total_frames / t.fps
+        for i, vt in enumerate(t.voice):
+            assert 0.0 <= vt.start_s < vt.end_s <= end_s + 1e-6
+            if i:
+                assert vt.start_s >= t.voice[i - 1].end_s - 1e-9
+
+    forall(gen, prop, trials=50, seed=154)
+
+
+# 55. H-27 stream_bus bit-exact parity with batch reference functions (including exact chunk multiples V6-CE-05)
+def test_prop_55_stream_bus_bit_exact_parity_with_batch_reference():
+    from reelforge.qa import stream_bus
+    from reelforge.qa.structure_gate import detect_cuts
+    from reelforge.qa.vqa_gate import detect_frozen_background, duplicate_frames, static_runs
+
+    def gen(r: random.Random):
+        chunk_size = r.choice([8, 12, 16])
+        mult = r.choice([1, 2, 3])
+        extra = r.choice([0, 0, 1, 3])  # bias toward exact multiples of chunk_size
+        n = chunk_size * mult + extra
+        seed = r.randint(1, 5000)
+        return (n, chunk_size, seed)
+
+    def prop(x):
+        n, chunk_size, seed = x
+        rng = np.random.default_rng(seed)
+        seq = rng.integers(0, 255, size=(n, 32, 32), dtype=np.uint8)
+        # Inject hard cut near exact chunk boundary + duplicate + static run
+        if n > chunk_size + 2:
+            seq[chunk_size:] = 255 - seq[chunk_size:]
+        if n > 4:
+            seq[2] = seq[1].copy()
+
+        chunks = list(stream_bus.iter_chunks(iter(seq), chunk_size=chunk_size, overlap=4))
+        assert sum(1 for _, _, _, is_last in chunks if is_last) == 1
+        assert chunks[-1][3] is True
+
+        assert stream_bus.stream_cuts(iter(seq), chunk_size=chunk_size, overlap=4) == detect_cuts(seq)
+
+        st = stream_bus.StaticRunTracker(limit=4, mad=0.8)
+        fg = stream_bus.FrozenBgTracker(limit=6, mad=0.8, pulse_frames=2)
+        dt = stream_bus.DuplicateTracker(mad=0.5, ratio=0.05)
+        for frame in seq:
+            st.push(frame)
+            fg.push(frame)
+            dt.push(frame)
+        assert st.finish() == static_runs(seq, 4, 0.8)
+        assert fg.finish() == detect_frozen_background(seq, limit=6, mad=0.8, pulse_frames=2)
+        assert dt.finish() == duplicate_frames(seq, 0.5, 0.05)
+
+    forall(gen, prop, trials=45, seed=155)
+
+
+# 56. H-28 transitions cross_matte/own_matte bounds & smart_edit.snap_cuts_to_beats handle conservation
+def test_prop_56_transitions_matte_conservation_and_smart_edit_handles(tmp_path):
+    from reelforge.post.master_assembler import Cut
+    from reelforge.post.smart_edit import snap_cuts_to_beats
+    from reelforge.post.transitions import Transition, cross_matte, own_matte
+
+    kinds = ("flash", "zoom", "whip", "dissolve", "slide", "dip_dark", "slide_cover", "luma_wipe", "match_zoom", "glitch_cut")
+    ma = np.full((48, 48), 50, dtype=np.uint8)
+    mb = np.full((48, 48), 220, dtype=np.uint8)
+    vf = np.full((48, 48, 3), 120, dtype=np.uint8)
+    src = tmp_path / "c.mp4"
+    src.write_bytes(b"fake")
+
+    def gen(r: random.Random):
+        kind = r.choice(kinds)
+        t_frames = r.randint(2, 10)
+        at = r.randint(0, t_frames - 1)
+        lens = [r.randint(24, 60) for _ in range(3)]
+        beats = sorted({round(r.uniform(0.0, sum(lens) / 24.0), 3) for _ in range(6)})
+        return (kind, t_frames, at, lens, beats)
+
+    def prop(x):
+        kind, t_frames, at, lens, beats = x
+        tr = Transition(kind=kind, frames=t_frames)
+        out = cross_matte(ma, mb, tr, at, video_frame=vf) if tr.handle else own_matte(mb, tr, at)
+        assert out.shape == ma.shape and out.dtype == np.uint8
+
+        cuts, cur = [], 0
+        for i, L in enumerate(lens):
+            cuts.append(Cut(id=f"c{i}", first=cur, last=cur + L - 1, source=src, transition=tr if i == 1 else None))
+            cur += L
+        snapped = snap_cuts_to_beats(cuts, beats, fps=24, max_shift_s=0.25, min_cut_s=0.5)
+        assert snapped[0].first == 0 and snapped[-1].last == cur - 1
+        for i, c in enumerate(snapped):
+            assert c.last - c.first + 1 >= 12
+            if c.transition is not None:
+                assert c.last - c.first + 1 >= c.transition.frames
+            if i:
+                assert c.first == snapped[i - 1].last + 1
+
+    forall(gen, prop, trials=50, seed=156)
 

@@ -6,9 +6,10 @@ exact mathematical equivalence with their full-array reference implementations.
 """
 from __future__ import annotations
 
+import inspect
 import math
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from itertools import islice
 
 import cv2
@@ -60,14 +61,28 @@ def build_card_masks(
         for part, words in captions(card, timeline.fps):
             layer = CardLayer(part, timeline, font, words)
             margin = layer.rim + layer.stroke
+            motion_kind = getattr(part, "motion", "none")
             for lx0, ly0, lx1, ly1 in layer.lines:
                 ax0 = max(0, int(math.floor((lx0 - margin) * sx)))
                 ay0 = max(0, int(math.floor((ly0 - margin) * sy)) - cy0)
                 ax1 = min(width, int(math.ceil((lx1 + margin) * sx)))
                 ay1 = min(out_h, int(math.ceil((ly1 + margin) * sy)) - cy0)
-                rise_ay1 = min(out_h, int(math.ceil((ly1 + margin + layer.shift) * sy)) - cy0)
-                if ax1 > ax0 and rise_ay1 > ay0:
-                    boxes.append((part.first, part.last, part.settled, (ax0, ay0, ax1, max(ay0, ay1)), (ax0, ay0, ax1, rise_ay1)))
+                if motion_kind == "slam":
+                    pad_x = int(math.ceil(0.20 * max(1, lx1 - lx0) * sx))
+                    pad_y = int(math.ceil(0.20 * max(1, ly1 - ly0) * sy))
+                    mx0 = max(0, ax0 - pad_x)
+                    my0 = max(0, ay0 - pad_y)
+                    mx1 = min(width, ax1 + pad_x)
+                    my1 = min(out_h, ay1 + pad_y)
+                elif motion_kind == "stagger":
+                    shift_px = max(layer.shift, round(0.30 * max(1, ly1 - ly0)))
+                    mx0, my0, mx1 = ax0, ay0, ax1
+                    my1 = min(out_h, int(math.ceil((ly1 + margin + shift_px) * sy)) - cy0)
+                else:
+                    mx0, my0, mx1 = ax0, ay0, ax1
+                    my1 = min(out_h, int(math.ceil((ly1 + margin + layer.shift) * sy)) - cy0)
+                if mx1 > mx0 and my1 > my0:
+                    boxes.append((part.first, part.last, part.settled, (ax0, ay0, ax1, max(ay0, ay1)), (mx0, my0, mx1, my1)))
     return boxes
 
 
@@ -189,19 +204,21 @@ def iter_chunks(
 ) -> Iterator[tuple[int, np.ndarray, int, bool]]:
     """Yield `(start_idx, block_array, tail_len, is_last)` from a frame iterator.
 
+    Uses a 1-frame lookahead peek so `is_last` is exact even when total frames is an exact multiple of `chunk_size`.
     Each block holds at most `chunk_size + overlap` frames (<= ~60 MB for 180x320 gray).
     """
     if chunk_size < 1 or overlap < 0:
         raise ValueError("chunk_size must be >= 1 and overlap >= 0")
+    it = iter(frames)
     tail: list[np.ndarray] = []
     at = 0
-    while True:
-        new = list(islice(frames, chunk_size))
-        if not new:
-            break
+    peek = next(it, None)
+    while peek is not None:
+        new = [peek, *islice(it, chunk_size - 1)]
+        peek = next(it, None)
         block = np.stack([*tail, *new])
         start_idx = at - len(tail)
-        is_last = len(new) < chunk_size
+        is_last = peek is None
         yield start_idx, block, len(tail), is_last
         at += len(new)
         tail = list(block[-overlap:]) if overlap else []
@@ -444,18 +461,314 @@ def stream_flash(frames: Iterator[np.ndarray], fps: float) -> tuple[float, int, 
     return worst_val, worst_at, warm.max_val
 
 
+def detect_gradual_cuts(
+    gray_block: np.ndarray,
+    hard_cuts: Sequence[int] = (),
+    *,
+    span: int = 12,
+    sim_thresh: float = 0.50,
+    min_gap: int = 12,
+) -> list[int]:
+    """Detect gradual dissolve / whip-pan transitions over `span` frames not already caught as hard cuts."""
+    n = len(gray_block)
+    if n <= span + 2:
+        return []
+    from reelforge.qa.structure_gate import _similarity_half
+
+    half = [cv2.resize(x, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA) for x in gray_block]
+    hard_set = set(hard_cuts)
+    found: list[int] = []
+    i = span // 2
+    while i < n - span // 2:
+        if any(abs(i - hc) <= span for hc in hard_set) or any(abs(i - fc) < min_gap for fc in found):
+            i += 1
+            continue
+        before = half[i - span // 2]
+        after = half[i + span // 2]
+        long_sim = _similarity_half(before, after)
+        if long_sim < sim_thresh:
+            # Verify smooth inter-frame steps across the transition (dissolve/whip) rather than one noisy frame
+            local_sims = [_similarity_half(half[k], half[k + 1]) for k in range(i - span // 2, i + span // 2)]
+            if local_sims and min(local_sims) >= 0.40 and float(np.mean(local_sims)) < 0.995:
+                # Pick center of steepest change inside window
+                steep = int(np.argmin(local_sims))
+                found.append(i - span // 2 + steep + 1)
+                i += min_gap
+                continue
+        i += 2
+    return found
+
+
 def stream_cuts(
     frames: Iterator[np.ndarray],
     *,
     chunk_size: int = CHUNK_SIZE,
     overlap: int = OVERLAP,
+    detect_gradual: bool = False,
 ) -> list[int]:
-    """Chunked cut detection matching `structure_gate.detect_cuts` with bounded memory."""
+    """Chunked cut detection matching `structure_gate.detect_cuts` with bounded memory and optional dissolve/whip detection."""
     from reelforge.qa.structure_gate import detect_cuts
 
+    eff_overlap = max(overlap, 16) if detect_gradual else overlap
     out: set[int] = set()
-    for start_idx, block, tail_len, is_last in iter_chunks(frames, chunk_size=chunk_size, overlap=overlap):
-        for c in detect_cuts(block):
-            if c >= min(4, tail_len) and (c < len(block) - 4 or is_last):
+    for start_idx, block, tail_len, is_last in iter_chunks(frames, chunk_size=chunk_size, overlap=eff_overlap):
+        hard = detect_cuts(block)
+        margin = min(4, tail_len)
+        for c in hard:
+            if c >= margin and (c < len(block) - 4 or is_last):
                 out.add(start_idx + c)
+        if detect_gradual:
+            g_margin = min(8, tail_len)
+            for c in detect_gradual_cuts(block, hard):
+                if c >= g_margin and (c < len(block) - 8 or is_last):
+                    out.add(start_idx + c)
     return sorted(out)
+
+
+def run_gates_single_pass(
+    video,
+    *,
+    vqa_t=None,
+    struct_p=None,
+    hook_p=None,
+    rhythm_preset: str | None = None,
+    rhythm_policy=None,
+    timeline=None,
+    words=None,
+    font: str | None = None,
+    need_vqa: bool = True,
+    need_structure: bool = True,
+    need_hook: bool = True,
+    need_rhythm: bool = False,
+    need_blueprint: bool = False,
+    frame_iter: Iterator[np.ndarray] | None = None,
+    info: dict | None = None,
+    limits=None,
+    policy=None,
+    words_path=None,
+) -> dict | tuple[dict, dict, dict]:
+    """Single-pass BGR streaming QA bus feeding vqa, flash, structure, hook, rhythm, and blueprint in ONE decode."""
+    from reelforge.media import decode, probe
+    from reelforge.qa import flash_gate, hook_gate, structure_gate, visual_rhythm_gate, vqa_gate
+    from reelforge.qa.vqa_gate import SMALL, active_crop_bounds, black_frames
+
+    tuple_mode = limits is not None or policy is not None or words_path is not None
+    if tuple_mode:
+        vqa_t = vqa_t or limits
+        struct_p = struct_p or policy
+        words = words or words_path
+        need_vqa = need_structure = need_hook = True
+        need_rhythm = need_blueprint = False
+
+    info = info or probe(video)
+    num, den = map(int, info["fps"].split("/"))
+    fps = num / den
+    total = int(info["frames"])
+    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+    aw, ah = size
+
+    vt = vqa_t or vqa_gate.Thresholds(width=info["width"], height=info["height"], fps=max(1, round(fps)))
+    sp = struct_p or structure_gate.StructurePolicy()
+    hp = hook_p or hook_gate.HookPolicy()
+
+    crop_y = active_crop_bounds(aw, ah, timeline)
+    still_vqa = round(vt.max_static_s * vt.fps)
+    frozen_vqa = round(vt.max_frozen_bg_s * vt.fps)
+    still_struct = round(sp.max_static_s * fps)
+    card_boxes = build_card_masks(timeline, aw, ah, crop_y=crop_y, font=font) if timeline is not None else None
+
+    vqa_static_tr = StaticRunTracker(still_vqa, vt.static_mad, card_boxes=card_boxes) if need_vqa else None
+    vqa_frozen_tr = FrozenBgTracker(frozen_vqa, vt.frozen_bg_mad, vt.pulse_frames) if need_vqa else None
+    vqa_dup_tr = DuplicateTracker(vt.dup_mad, vt.dup_ratio, card_boxes=card_boxes) if need_vqa else None
+    vqa_blacks: list[int] = []
+
+    plain_fl = _TurnFlashState(fps, 0.1, dark_limit=0.8) if need_vqa else None
+    warm_fl = _TurnFlashState(fps, 20.0, use_pure=True) if need_vqa else None
+    fl_worst, fl_at = 0.0, 0
+
+    same_static = need_vqa and need_structure and (still_vqa == still_struct) and (vt.static_mad == sp.static_mad)
+    struct_static_tr = None if (same_static or not need_structure) else StaticRunTracker(still_struct, sp.static_mad, card_boxes=card_boxes)
+    struct_hook_n = min(total, round(sp.hook_s * fps))
+    struct_hook_diffs: list[float] = [0.0]
+    prev_struct_hook: np.ndarray | None = None
+
+    hook_black_n = min(total, round(hp.black_s * fps))
+    hook_blacks: list[int] = []
+
+    rhythm_hook_n = max(2, round(1.5 * fps))
+    rhythm_hook_diffs: list[float] = []
+    prev_rhythm_hook: np.ndarray | None = None
+    tl_spans = [(c.first, c.last) for c in timeline.cuts] if timeline is not None else None
+    tl_mid_set = {(a + b) // 2 for a, b in tl_spans} if tl_spans is not None else None
+    mid_hists: dict[int, np.ndarray] = {}
+    all_hists: list[np.ndarray] = []
+
+    bp_hook_n = min(total, max(2, round(3.0 * fps)))
+    bp_hook_diffs: list[float] = []
+    bp_all_diffs: list[float] = []
+    bp_bright_sum = 0.0
+    bp_std_sum = 0.0
+    bp_prev: np.ndarray | None = None
+    bp_first_motion_s: float | None = None
+
+    need_cuts = (need_structure and timeline is None) or (need_rhythm and timeline is None) or need_blueprint
+    detected_cuts: set[int] = set()
+    gray_tail: list[np.ndarray] = []
+    rhythm_crop_y = crop_y
+    rhythm_crop_checked = timeline is not None
+    counted = 0
+
+    src_iter = frame_iter if frame_iter is not None else decode(video, *size, gray=False)
+    for start_idx, block_bgr, _tail_len, is_last in iter_chunks(src_iter, chunk_size=256, overlap=0):
+        if need_rhythm and not rhythm_crop_checked:
+            rhythm_crop_y = visual_rhythm_gate._detect_letterbox_crop(block_bgr)
+            rhythm_crop_checked = True
+        full_gray = np.stack([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in block_bgr])
+        active_gray = full_gray[:, crop_y[0] : crop_y[1]] if crop_y is not None else full_gray
+
+        if need_cuts:
+            cut_src = full_gray[:, rhythm_crop_y[0] : rhythm_crop_y[1]] if (rhythm_crop_y is not None and need_rhythm and timeline is None) else full_gray
+            g_tail_len = len(gray_tail)
+            g_block = np.concatenate([np.stack(gray_tail), cut_src], axis=0) if gray_tail else cut_src
+            g_start = start_idx - g_tail_len
+            for c in structure_gate.detect_cuts(g_block):
+                if c >= min(4, g_tail_len) and (c < len(g_block) - 4 or is_last):
+                    detected_cuts.add(g_start + c)
+            gray_tail = list(g_block[-OVERLAP:])
+
+        if need_vqa or need_hook:
+            blk_offsets = black_frames(active_gray, vt.black_mean, vt.black_p99)
+            for off in blk_offsets:
+                f_idx = start_idx + off
+                if need_vqa:
+                    vqa_blacks.append(f_idx)
+                if need_hook and f_idx < hook_black_n:
+                    hook_blacks.append(f_idx)
+
+        for j in range(len(block_bgr)):
+            idx = start_idx + j
+            bgr = block_bgr[j]
+            g_act = active_gray[j]
+            g_full = full_gray[j]
+
+            if need_vqa:
+                assert vqa_static_tr is not None and vqa_frozen_tr is not None and vqa_dup_tr is not None
+                assert plain_fl is not None and warm_fl is not None
+                vqa_static_tr.push(g_act)
+                vqa_frozen_tr.push(g_act)
+                vqa_dup_tr.push(g_act)
+                light, red, pure = flash_gate.tiles(bgr)
+                pf = plain_fl.push(light)
+                wf = warm_fl.push(red, pure)
+                m_fl = pf if pf >= wf else wf
+                if m_fl > fl_worst:
+                    fl_worst, fl_at = m_fl, idx
+
+            if need_structure:
+                if idx < struct_hook_n:
+                    if prev_struct_hook is not None:
+                        cm = card_mask_for_frames(card_boxes, g_act.shape, idx, idx - 1) if card_boxes is not None else None
+                        _, eff = sparse_active_motion(g_act, prev_struct_hook, mad_thresh=sp.motion_mad, card_mask=cm)
+                        struct_hook_diffs.append(eff)
+                    prev_struct_hook = g_act
+                if struct_static_tr is not None:
+                    struct_static_tr.push(g_act)
+
+            if need_rhythm:
+                act_bgr = bgr[rhythm_crop_y[0] : rhythm_crop_y[1]] if rhythm_crop_y is not None else bgr
+                if idx < rhythm_hook_n:
+                    g_rh = g_full[rhythm_crop_y[0] : rhythm_crop_y[1]] if rhythm_crop_y is not None else g_full
+                    if prev_rhythm_hook is not None:
+                        rhythm_hook_diffs.append(float(np.abs(g_rh.astype(np.int16) - prev_rhythm_hook).mean()))
+                    prev_rhythm_hook = g_rh
+                if tl_mid_set is not None:
+                    if idx in tl_mid_set:
+                        mid_hists[idx] = visual_rhythm_gate._frame_hist(act_bgr)
+                else:
+                    all_hists.append(visual_rhythm_gate._frame_hist(act_bgr))
+
+            if need_blueprint:
+                bp_bright_sum += float(g_full.mean())
+                bp_std_sum += float(g_full.std())
+                if bp_prev is not None:
+                    d_bp = float(np.abs(g_full.astype(np.int16) - bp_prev).mean())
+                    bp_all_diffs.append(d_bp)
+                    if idx < bp_hook_n:
+                        bp_hook_diffs.append(d_bp)
+                    if bp_first_motion_s is None and d_bp > 0.8:
+                        bp_first_motion_s = round((idx - 1) / fps, 3)
+                bp_prev = g_full
+
+            counted += 1
+
+    cuts_sorted = sorted(detected_cuts)
+    bus: dict = {"info": info, "total_frames": counted, "detected_cuts": cuts_sorted}
+    if need_vqa:
+        assert vqa_static_tr is not None and vqa_frozen_tr is not None and vqa_dup_tr is not None and warm_fl is not None
+        vqa_static_runs = vqa_static_tr.finish()
+        fl_fails = (
+            [f"FLASH_LIMIT: {fl_worst:g} flashes in the second that ends at {fl_at * den / num:.2f} s, maximum {flash_gate.MAX_FLASHES} (WCAG 2.3.1)"]
+            if fl_worst > flash_gate.MAX_FLASHES
+            else []
+        )
+        bus |= {
+            "vqa_static_runs": vqa_static_runs,
+            "vqa_frozen_runs": vqa_frozen_tr.finish() if frozen_vqa else [],
+            "vqa_blacks": vqa_blacks,
+            "vqa_dup_tr": vqa_dup_tr,
+            "flash": {"most_in_one_second": fl_worst, "red": float(warm_fl.max_val), "limit": flash_gate.MAX_FLASHES, "fails": fl_fails},
+        }
+    if need_structure:
+        bus |= {
+            "struct_hook_diffs": struct_hook_diffs,
+            "struct_static_runs": bus["vqa_static_runs"] if same_static else struct_static_tr.finish(),  # type: ignore[union-attr]
+        }
+    if need_hook:
+        bus |= {"hook_black": hook_blacks, "hook_black_s": hp.black_s}
+    if need_rhythm:
+        if tl_spans is not None:
+            r_spans = tl_spans
+            r_hists = [mid_hists[(a + b) // 2] for a, b in r_spans]
+        else:
+            edges = [0, *cuts_sorted, counted]
+            r_spans = [(a, b - 1) for a, b in zip(edges, edges[1:]) if b > a]
+            r_hists = [all_hists[(a + b) // 2] for a, b in r_spans]
+        bus |= {"rhythm_spans": r_spans, "rhythm_hists": r_hists, "rhythm_hook_diffs": rhythm_hook_diffs}
+    if need_blueprint:
+        bus["blueprint_video"] = {
+            "counted": counted,
+            "cuts": cuts_sorted,
+            "hook_diffs": bp_hook_diffs,
+            "all_diffs": bp_all_diffs,
+            "bright_sum": bp_bright_sum,
+            "std_sum": bp_std_sum,
+            "first_motion_s": bp_first_motion_s,
+            "hook_n": bp_hook_n,
+        }
+
+    out: dict = {"bus": bus}
+    if need_vqa:
+        if "_bus" in inspect.signature(vqa_gate.run_gate).parameters:
+            out["vqa"] = vqa_gate.run_gate(video, vt, timeline=timeline, _bus=bus)
+        else:
+            out["vqa"] = vqa_gate.run_gate(video, vt, timeline)
+    if need_structure:
+        if "_bus" in inspect.signature(structure_gate.run_gate).parameters:
+            out["structure"] = structure_gate.run_gate(video, sp, timeline=timeline, font=font, _bus=bus)
+        else:
+            out["structure"] = structure_gate.run_gate(video, sp, timeline)
+    if need_hook:
+        if "_bus" in inspect.signature(hook_gate.run_gate).parameters:
+            out["hook"] = hook_gate.run_gate(video, timeline=timeline, words=words, policy=hp, _bus=bus)
+        else:
+            out["hook"] = hook_gate.run_gate(video, timeline, words)
+    if need_rhythm:
+        out["rhythm"] = visual_rhythm_gate.check_video(
+            video,
+            preset=rhythm_preset or "viral_short",  # type: ignore[arg-type]
+            policy=rhythm_policy,
+            _bus=bus,
+        )
+    if tuple_mode:
+        return out["vqa"], out["structure"], out["hook"]
+    return out

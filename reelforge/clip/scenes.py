@@ -23,14 +23,17 @@ def detect_adaptive_cuts(
     min_score: float = 18.0,
     min_scene_frames: int = 12,
     flash_sim: float = 0.85,
+    detect_gradual: bool = False,
 ) -> list[int]:
-    """Return 0-indexed frame numbers where a real scene cut starts (streaming, <50 MB RAM)."""
+    """Return 0-indexed frame numbers where a real scene cut starts (streaming, <50 MB RAM, optional dissolve/whip)."""
     if info["frames"] < 4:
         return []
     size = (96, 160) if info["width"] <= info["height"] else (160, 96)
     ring: deque[np.ndarray] = deque(maxlen=2)
+    grad_ring: deque[np.ndarray] = deque(maxlen=14)
     diffs: list[float] = []
     flash_flags: list[bool] = []
+    gradual_cands: list[int] = []
 
     def _hsv_luma_diff(a: np.ndarray, b: np.ndarray) -> float:
         ha = cv2.cvtColor(a, cv2.COLOR_BGR2HSV).astype(np.float32)
@@ -50,7 +53,7 @@ def detect_adaptive_cuts(
             return float(np.dot(ga, gb) / den)
         return 1.0 if _hsv_luma_diff(a, b) < min_score * 0.5 else 0.0
 
-    for frame in decode(video, *size):
+    for idx, frame in enumerate(decode(video, *size)):
         if len(ring) >= 1:
             diffs.append(_hsv_luma_diff(ring[-1], frame))
             flash_flags.append(False)
@@ -61,6 +64,16 @@ def detect_adaptive_cuts(
                 flash_flags[-1] = True
                 flash_flags[-2] = True
         ring.append(frame)
+        if detect_gradual:
+            grad_ring.append(frame)
+            if len(grad_ring) == grad_ring.maxlen and idx % 2 == 0:
+                long_d = _hsv_luma_diff(grad_ring[0], grad_ring[-1])
+                long_c = _luma_corr(grad_ring[0], grad_ring[-1])
+                win_diffs = diffs[max(0, len(diffs) - 12):]
+                if long_d >= min_score * 1.1 and long_c < 0.55 and win_diffs and max(win_diffs) < min_score:
+                    center = idx - len(grad_ring) // 2
+                    if center >= min_scene_frames and (not gradual_cands or center - gradual_cands[-1] >= min_scene_frames):
+                        gradual_cands.append(center)
 
     if not diffs:
         return []
@@ -81,4 +94,9 @@ def detect_adaptive_cuts(
         if val > med + mad_k * mad and val > med * 2.2:
             cuts.append(frame_idx)
             last_cut = frame_idx
+    if detect_gradual and gradual_cands:
+        for gc in gradual_cands:
+            if all(abs(gc - hc) >= min_scene_frames for hc in cuts):
+                cuts.append(gc)
+        cuts.sort()
     return cuts
