@@ -17,6 +17,7 @@ import json
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -239,14 +240,14 @@ def _loudness_both(video, channels: int) -> tuple[dict[str, float], dict[str, fl
 
 
 def ssim(a: np.ndarray, b: np.ndarray) -> float:
-    """Mean SSIM of two uint8 gray images: Gaussian window, sigma 1.5, as in Wang et al. 2004."""
-    x, y = a.astype(np.float64), b.astype(np.float64)
+    """Mean SSIM of two uint8 gray images: Gaussian window, sigma 1.5, as in Wang et al. 2004 (float32 fast path)."""
+    x, y = a.astype(np.float32), b.astype(np.float32)
     g = lambda im: cv2.GaussianBlur(im, (11, 11), 1.5)  # noqa: E731
     mx, my = g(x), g(y)
     vx, vy, cov = g(x * x) - mx * mx, g(y * y) - my * my, g(x * y) - mx * my
-    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
-    s = ((2 * mx * my + c1) * (2 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
-    return float(s[5:-5, 5:-5].mean())
+    c1, c2 = np.float32((0.01 * 255) ** 2), np.float32((0.03 * 255) ** 2)
+    s = ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+    return float(s[5:-5, 5:-5].mean(dtype=np.float64))
 
 
 def psnr(a: np.ndarray, b: np.ndarray) -> float:
@@ -420,13 +421,30 @@ def compare_sound(reference, video, channels: int) -> dict:
     return {"length_diff_s": round((len_b - len_a) / RATE, 4), "gain_db": round(float(gain), 3), "delay_ms": round(1000 * (late / RATE - picture), 2), "worst_window": worst}
 
 
+def _score_pair(xy: tuple[np.ndarray, np.ndarray]) -> tuple[float, float, float, float]:
+    x, y = xy
+    return (ssim(x, y), psnr(x, y), tile_shift(x, y), float(y.mean() - x.mean()))
+
+
 def compare(reference, video, t: Thresholds) -> dict:
     """Full-size luma comparison, and the sound. Different size or length is an error, never a misaligned score."""
     a, b = probe(reference), probe(video)
     if any(a[k] != b[k] for k in ("width", "height", "fps", "frames")):
         raise ValueError(f"reference and video differ in format: {a} / {b}")
     pairs = zip(decode(reference, a["width"], a["height"], gray=True), decode(video, a["width"], a["height"], gray=True), strict=True)
-    scores = [(ssim(x, y), psnr(x, y), tile_shift(x, y), float(y.mean() - x.mean())) for x, y in pairs]
+    scores: list[tuple[float, float, float, float]] = []
+    do_audio = bool(a["channels"]) and a["channels"] == b["channels"]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        audio_fut = pool.submit(compare_sound, reference, video, a["channels"]) if do_audio else None
+        batch: list[tuple[np.ndarray, np.ndarray]] = []
+        for pair in pairs:
+            batch.append(pair)
+            if len(batch) >= 16:
+                scores.extend(pool.map(_score_pair, batch))
+                batch.clear()
+        if batch:
+            scores.extend(pool.map(_score_pair, batch))
+        audio_res = audio_fut.result() if audio_fut is not None else None
     bad = [i for i, (s, p, d, _) in enumerate(scores) if s < t.min_ssim or p < t.min_psnr or d > t.max_tile_shift]
     shift = np.array([x for *_, x in scores])
     flicker = np.abs(np.diff(shift, prepend=shift[:1]))
@@ -442,7 +460,8 @@ def compare(reference, video, t: Thresholds) -> dict:
     elif a["channels"] != b["channels"]:
         fails.append(f"the sound has {b['channels']} channels, the reference {a['channels']}")
     else:
-        r["audio"] = s = compare_sound(reference, video, a["channels"])
+        assert audio_res is not None
+        r["audio"] = s = audio_res
         fails += [msg for wrong, msg in (
             (abs(s["length_diff_s"]) > t.max_audio_length_diff_s, f"the length of the sound differs by {s['length_diff_s']} s, maximum {t.max_audio_length_diff_s}"),
             (abs(s["gain_db"]) > t.max_gain_db, f"the sound differs by {s['gain_db']} dB in level, maximum {t.max_gain_db}"),
@@ -451,44 +470,53 @@ def compare(reference, video, t: Thresholds) -> dict:
     return r | {"fails": [f"reference: {x}" for x in fails], "warnings": [f"reference: {x}" for x in warnings]}
 
 
-def run_gate(video, t: Thresholds | None = None, reference=None, timeline=None) -> dict:
+def run_gate(video, t: Thresholds | None = None, reference=None, timeline=None, *, _bus: dict | None = None) -> dict:
     """timeline: the Timeline of the film, to tell locked shots from frozen pictures."""
-    t, info = t or Thresholds(), probe(video)
+    t, info = t or Thresholds(), (_bus["info"] if _bus and "info" in _bus else probe(video))
     if timeline and timeline.total_frames != info["frames"]:
         raise ValueError("the timeline does not describe this video")
-    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
-    aw, ah = size
-    crop_y = active_crop_bounds(aw, ah, timeline)
     locked, plate_2d, cadences = locked_spans(timeline), plate_2d_spans(timeline), cadence_spans(timeline)
     stepped_ramps = stepped_ramp_spans(timeline)
     still, frozen = round(t.max_static_s * t.fps), round(t.max_frozen_bg_s * t.fps)
-    card_boxes = build_card_masks(timeline, aw, ah, crop_y=crop_y) if timeline is not None else None
-    static_tr = StaticRunTracker(still, t.static_mad, card_boxes=card_boxes)
-    frozen_tr = FrozenBgTracker(frozen, t.frozen_bg_mad, t.pulse_frames)
-    dup_tr = DuplicateTracker(t.dup_mad, t.dup_ratio, card_boxes=card_boxes)
-    blacks: list[int] = []
-    # Single-pass 1024-frame sliding chunk streaming (peak < 80 MB regardless of film length)
-    for start_idx, block, tail_len, _ in iter_chunks(decode(video, *size, gray=True), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
-        fresh = block[tail_len:]
-        if crop_y is not None:
-            cy0, cy1 = crop_y
-            fresh = fresh[:, cy0:cy1]
-        base = start_idx + tail_len
-        for offset in black_frames(fresh, t.black_mean, t.black_p99):
-            blacks.append(base + offset)
-        for frame in fresh:
-            static_tr.push(frame)
-            frozen_tr.push(frame)
-            dup_tr.push(frame)
-    static, held = split_by_camera(static_tr.finish(), locked, still)
-    raw_frozen = frozen_tr.finish() if frozen else []
+    if _bus is not None and "vqa_static_runs" in _bus:
+        raw_static = _bus["vqa_static_runs"]
+        raw_frozen = _bus["vqa_frozen_runs"]
+        blacks = list(_bus["vqa_blacks"])
+        repeated = _bus["vqa_dup_tr"].finish(cadence_spans=cadences or None)
+        flash_res = _bus["flash"]
+    else:
+        size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+        aw, ah = size
+        crop_y = active_crop_bounds(aw, ah, timeline)
+        card_boxes = build_card_masks(timeline, aw, ah, crop_y=crop_y) if timeline is not None else None
+        static_tr = StaticRunTracker(still, t.static_mad, card_boxes=card_boxes)
+        frozen_tr = FrozenBgTracker(frozen, t.frozen_bg_mad, t.pulse_frames)
+        dup_tr = DuplicateTracker(t.dup_mad, t.dup_ratio, card_boxes=card_boxes)
+        blacks = []
+        # Single-pass 1024-frame sliding chunk streaming (peak < 80 MB regardless of film length)
+        for start_idx, block, tail_len, _ in iter_chunks(decode(video, *size, gray=True), chunk_size=CHUNK_SIZE, overlap=OVERLAP):
+            fresh = block[tail_len:]
+            if crop_y is not None:
+                cy0, cy1 = crop_y
+                fresh = fresh[:, cy0:cy1]
+            base = start_idx + tail_len
+            for offset in black_frames(fresh, t.black_mean, t.black_p99):
+                blacks.append(base + offset)
+            for frame in fresh:
+                static_tr.push(frame)
+                frozen_tr.push(frame)
+                dup_tr.push(frame)
+        raw_static = static_tr.finish()
+        raw_frozen = frozen_tr.finish() if frozen else []
+        repeated = dup_tr.finish(cadence_spans=cadences or None)
+        flash_res = flash_gate.run_gate(video, info)
+    static, held = split_by_camera(raw_static, locked, still)
     non_locked_bg, held_background = split_by_camera(raw_frozen, locked, frozen)
     background, plate_2d_background = split_by_camera(non_locked_bg, plate_2d, frozen)
-    repeated = dup_tr.finish(cadence_spans=cadences or None)
     exempt_dup = [*locked, *stepped_ramps]
     duplicates = [i for i in repeated if not any(a <= i <= b for a, b in exempt_dup)]  # a slide or stepped speed-ramp repeats its own picture
     r = {"video": Path(video).name, **info, "static": static, "frozen_background": background, "black": blacks, "duplicates": duplicates,
-         "flash": flash_gate.run_gate(video, info)}
+         "flash": flash_res}
     warnings = [f"{what} in a locked shot: {x}" for what, x in ((f"static longer than {t.max_static_s:g} s", held),
                                                               (f"background still longer than {t.max_frozen_bg_s:g} s", held_background),
                                                               ("repeated frames", sorted(set(repeated) - set(duplicates))[:10])) if x]

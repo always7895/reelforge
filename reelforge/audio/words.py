@@ -44,7 +44,7 @@ class Word(Quiet):
 
 
 class Words(Versioned, Quiet):
-    timing_source: Literal["faster_whisper", "script_estimated", "manual"]
+    timing_source: Literal["faster_whisper", "remote_asr", "script_estimated", "manual"]
     words: tuple[Word, ...] = Field(min_length=1)
     text_source: Literal["script", "recognized"] = "script"  # recognized: nobody has read it yet, see transcribe.py
     NEW: ClassVar[frozenset[str]] = frozenset({"text_source"})
@@ -59,9 +59,15 @@ class Words(Versioned, Quiet):
             raise ValueError("the words of a line must stand together")
         return self
 
-    def cues(self) -> list[Cue]:
-        """One caption per line. It never overlaps the next one."""
-        lines = [tuple(g) for _, g in groupby(self.words, key=lambda w: (w.segment_id, w.line_idx))]
+    def cues(self, max_units: int = LINE_UNITS, *, max_words: int | None = None) -> list[Cue]:
+        """One caption per line, or split into Hormozi burst cues of <= max_words words. Never overlaps the next cue."""
+        if max_words is not None and max_words < 1:
+            raise ValueError("max_words must be >= 1")
+        groups = [tuple(g) for _, g in groupby(self.words, key=lambda w: (w.segment_id, w.line_idx))]
+        if max_words is None:
+            lines = groups
+        else:
+            lines = [g[i : i + max_words] for g in groups for i in range(0, len(g), max_words)]
         ends = [x[0].start_s for x in lines[1:]] + [math.inf]
         return [Cue(text=join(w.word for w in x), start_s=x[0].start_s, end_s=max(x[-1].end_s, min(x[-1].end_s + HOLD_S, after)), words=x) for x, after in zip(lines, ends)]
 

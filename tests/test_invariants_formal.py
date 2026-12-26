@@ -1,4 +1,4 @@
-"""Formal invariant verifications and exact regression tests for all 15 counterexample bugs fixed in v2.0.0."""
+"""Formal invariant verifications and exact regression tests for all counterexample bugs fixed across v2.0..v6.0."""
 from __future__ import annotations
 
 import json
@@ -498,4 +498,357 @@ def test_v5_static_staged_flow_uses_uncertain_not_owed(tmp_path):
     # If human did not submit (balance still 100), observe(100) must NOT falsely HALT!
     gate.observe(100)
     assert gate.state() == "READY"
+
+
+# =============================================================================
+# v6.0 Formal Invariant Verifications & Counterexamples (W2 Audit)
+# =============================================================================
+
+
+def test_v6_ce01_mcp_blocks_playlist_in_audit_matte_assemble_split_and_fetch_escape(tmp_path):
+    """V6-CE-01: MCP Workspace blocks escape paths in fetch, validates Cut.matte & split_stream in assemble() AND all media in audit()."""
+    ws = Workspace(tmp_path)
+    # 1. fetch key escape must be blocked by _inside()
+    with pytest.raises(RpcError):
+        ws._inside({"fetch": "../secret.txt"})
+
+    # Prepare a valid tiny clip and an FFmpeg concat playlist file masquerading as media
+    from reelforge.mcp_server import AssembleArgs, AuditArgs
+    from reelforge.media import Encoder
+
+    good_mp4 = tmp_path / "good.mp4"
+    with Encoder(good_mp4, 64, 64, 24, frames=12) as enc:
+        for i in range(12):
+            enc.write(np.full((64, 64, 3), i * 15, dtype=np.uint8).tobytes())
+    playlist = tmp_path / "evil.mp4"
+    playlist.write_text("ffconcat version 1.0\nfile '/etc/passwd'\n", encoding="utf-8")
+
+    # 2. assemble() must reject playlist in Cut.matte
+    tl_matte = tmp_path / "tl_matte.json"
+    tl_matte.write_text(json.dumps({
+        "width": 64, "height": 64, "fps": 24, "total_frames": 12,
+        "cuts": [{"id": "c1", "first": 0, "last": 11, "source": str(good_mp4), "matte": str(playlist)}],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a video or sound file"):
+        ws.assemble(AssembleArgs(timeline="tl_matte.json", out="out.mp4"))
+
+    # 3. assemble() must reject playlist in Timeline.split_stream.source
+    tl_split = tmp_path / "tl_split.json"
+    tl_split.write_text(json.dumps({
+        "width": 64, "height": 64, "fps": 24, "total_frames": 12,
+        "cuts": [{"id": "c1", "first": 0, "last": 11, "source": str(good_mp4)}],
+        "split_stream": {"source": str(playlist), "ratio": 0.35},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a video or sound file"):
+        ws.assemble(AssembleArgs(timeline="tl_split.json", out="out.mp4"))
+
+    # 4. audit() must reject playlist in Timeline.cuts[].source and Cut.matte
+    tl_audit = tmp_path / "tl_audit.json"
+    tl_audit.write_text(json.dumps({
+        "width": 64, "height": 64, "fps": 24, "total_frames": 12,
+        "cuts": [{"id": "c1", "first": 0, "last": 11, "source": str(playlist)}],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a video or sound file"):
+        ws.audit(AuditArgs(video="good.mp4", timeline="tl_audit.json"))
+
+
+def test_v6_ce03a_export_blocks_name_traversal_before_writing(tmp_path):
+    """V6-CE-03a: export.bundle.export() rejects unsafe traversal names BEFORE creating directories or writing files."""
+    from reelforge.export import bundle
+
+    out = tmp_path / "exp_out"
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+    tl = Timeline(width=240, height=426, fps=24, total_frames=24, cuts=(Cut(id="c1", first=0, last=23, source=clip),))
+    for evil in ("../pwned", "a/b", "a\\b", "..", ".", "bad\x00name"):
+        with pytest.raises(ValueError, match="unsafe export name"):
+            bundle.export(tl, out, name=evil)
+        assert not out.exists()
+
+
+def test_v6_ce04a_vram_respects_gpu_lock_and_case_insensitive_cuda_none(monkeypatch):
+    """V6-CE-04a: vram._visible_gpu_id() recognizes CUDA_VISIBLE_DEVICES=None/-1/NoDevFiles; comfy_queue_busy() respects local GPU lock."""
+    from reelforge import vram
+
+    monkeypatch.delenv("REELFORGE_DISABLE_LOCAL_GPU", raising=False)
+    for val in ("", "-1", "none", "None", "NONE", "NoDevFiles", "nodevfiles"):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", val)
+        assert vram._visible_gpu_id() is None
+
+    monkeypatch.setenv("REELFORGE_DISABLE_LOCAL_GPU", "1")
+    assert vram.comfy_queue_busy("http://127.0.0.1:8188") is None
+
+
+def test_v6_ce05_stream_cuts_exact_chunk_multiple_preserves_tail_cuts():
+    """V6-CE-05: stream_bus.iter_chunks() and stream_cuts() emit exact tail cuts when N is an exact multiple of chunk_size."""
+    from reelforge.qa.stream_bus import iter_chunks, stream_cuts
+    from reelforge.qa.structure_gate import detect_cuts
+
+    rng = np.random.default_rng(2026)
+    n = 32  # exact multiple of chunk_size=16
+    frames = np.zeros((n, 32, 32), dtype=np.uint8)
+    a = rng.integers(0, 80, size=(32, 32), dtype=np.uint8)
+    b = rng.integers(180, 255, size=(32, 32), dtype=np.uint8)
+    frames[:28] = a
+    frames[28:] = b  # tail cut inside last chunk overlap window!
+
+    chunks = list(iter_chunks(iter(frames), chunk_size=16, overlap=8))
+    assert [c[3] for c in chunks] == [False, True]
+    assert stream_cuts(iter(frames), chunk_size=16, overlap=8) == detect_cuts(frames) == [28]
+
+
+def test_v6_ce06_viral_benchmark_face_coverage_behind_skip_and_calibrate_dedup_scale(tmp_path):
+    """V6-CE-06: detect_face_card_occlusion catches small face 100% occluded by wide card, skips behind_subject; calibrate dedups & scales comparably."""
+    from reelforge.media import Encoder
+    from reelforge.qa.viral_benchmark import calibrate, detect_face_card_occlusion
+
+    vid = tmp_path / "face_test.mp4"
+    with Encoder(vid, 360, 640, 24, frames=12) as enc:
+        for _ in range(12):
+            enc.write(np.full((640, 360, 3), 120, dtype=np.uint8).tobytes())
+    matte = tmp_path / "matte.mp4"
+    matte.write_bytes(vid.read_bytes())
+
+    # Small 30x30 face fully inside wide top card box (IoU ~ 0.02 < 0.05, but face_coverage == 1.0 > 0.15!)
+    tl_top = Timeline(
+        width=360, height=640, fps=24, total_frames=12,
+        cuts=(Cut(id="c1", first=0, last=11, source=vid),),
+        cards=(Card(text="WIDE BANNER TITLE HERE", first=0, last=11, position="top", size=0.08, backing="box"),),
+    )
+    res_fail = detect_face_card_occlusion(vid, tl_top, face_detector=lambda f: [(165, 90, 195, 120)])
+    assert res_fail["status"] == "FAIL"
+    assert res_fail["collisions"][0]["face_coverage"] > 0.15
+
+    # behind_subject card sits BEHIND subject matte -> must NOT flag face-card occlusion
+    tl_behind = Timeline(
+        width=360, height=640, fps=24, total_frames=12,
+        cuts=(Cut(id="c1", first=0, last=11, source=vid, matte=matte),),
+        cards=(Card(text="BEHIND TITLE", first=0, last=11, position="top", size=0.08, backing="box", layer="behind_subject"),),
+    )
+    res_behind = detect_face_card_occlusion(vid, tl_behind, face_detector=lambda f: [(165, 90, 195, 120)])
+    assert res_behind["status"] == "PASS"
+
+    # calibrate() deduplicates repeated reports for the same video and scales retention vs views comparably
+    rdir = tmp_path / "reps"
+    rdir.mkdir()
+    videos = []
+    for i in range(6):
+        vid_id = f"v{i}"
+        bp = {
+            "source_name": f"{vid_id}.mp4",
+            "cut_rate_per_min": 20.0 + i,
+            "median_shot_s": 2.0,
+            "rhythm_cv": 0.4,
+            "hook_3s_motion_mad": 6.0,
+            "rolling_window_45_90s_cut_rate": 18.0,
+        }
+        (rdir / f"{vid_id}.json").write_text(json.dumps({"video_id": vid_id, "track": "explainer_edu", "blueprint": bp}), encoding="utf-8")
+        if i == 0:
+            # Duplicate report for v0 must NOT inflate sample count
+            (rdir / f"{vid_id}_dup.json").write_text(json.dumps({"video_id": vid_id, "track": "explainer_edu", "blueprint": bp}), encoding="utf-8")
+        if i < 5:
+            videos.append({"id": vid_id, "views": 2000, "retention_3s": 0.85, "average_viewed": 0.75})
+        else:
+            # Missing retention metrics with huge views must NOT beat high-retention cohort
+            videos.append({"id": vid_id, "views": 50000})
+    apath = tmp_path / "analytics.json"
+    apath.write_text(json.dumps({"videos": videos}), encoding="utf-8")
+    cal = calibrate(rdir, apath, track="explainer_edu", min_samples=6, min_views=1000)
+    assert cal["status"] == "CALIBRATED"
+    assert cal["valid_samples"] == 6  # duplicate v0_dup deduplicated!
+    assert cal["targets"]["cut_rate_per_min"][1] <= 24.0  # v5 (cut_rate=25.0, missing retention) excluded from top-5 cohort!
+
+
+def test_v6_ce07_silence_arbitrary_sample_rate_and_short_tail_retime(tmp_path):
+    """V6-CE-07: silences(speech_band=False) reads WAV framerate dynamically; retime() keeps ultra-short tail clusters monotonic & non-overlapping."""
+    wav = tmp_path / "sr16k.wav"
+    sr = 16000
+    tone = (np.sin(2.0 * np.pi * 500.0 * np.arange(sr // 2) / sr) * 16000.0).astype("<i2")
+    sil = np.zeros(sr, dtype="<i2")
+    with wave.open(str(wav), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(sr)
+        f.writeframes(np.concatenate([tone, sil, tone]).tobytes())
+    got = silences(wav, -40.0, 0.5, speech_band=False)
+    assert len(got) == 1 and abs(got[0][0] - 0.5) <= 0.03 and abs(got[0][1] - 1.5) <= 0.03
+
+    # Cluster of 3 tiny words packed right against clip end
+    from reelforge.clip.silence import Run
+
+    fps = Fraction(24)
+    w1 = Word(word="a", start_s=0.9994, end_s=0.9995, segment_id="s1", line_idx=0)
+    w2 = Word(word="b", start_s=0.9995, end_s=0.9996, segment_id="s1", line_idx=0)
+    w3 = Word(word="c", start_s=0.9996, end_s=0.9997, segment_id="s1", line_idx=0)
+    rt = retime(Words(timing_source="script_estimated", text_source="script", words=(w1, w2, w3)), [Run(first=0, count=24, at=0)], fps)
+    assert len(rt.words) == 3
+    for i, w in enumerate(rt.words):
+        assert w.end_s > w.start_s
+        if i:
+            assert w.start_s >= rt.words[i - 1].end_s - 1e-9
+
+
+def test_v6_ce14_clipper_word_crossing_total_s_never_split():
+    """V6-CE-14: clipper.edges() never places 0.0 or total_s inside a spoken word straddling the boundary."""
+    from reelforge.clip.clipper import edges
+
+    words = (
+        Word(word="start", start_s=0.0, end_s=0.4, segment_id="s1", line_idx=0),
+        Word(word="mid", start_s=1.0, end_s=1.5, segment_id="s1", line_idx=0),
+        Word(word="straddle", start_s=4.8, end_s=5.3, segment_id="s1", line_idx=0),
+    )
+    marks = edges([0.2, 2.0, 5.0], None, words, total_s=5.0)
+    assert 5.0 not in marks  # must not slice through "straddle" (4.8..5.3)
+    assert 4.8 in marks
+    for m in marks:
+        assert not any(w.start_s + 1e-9 < m < w.end_s - 1e-9 for w in words)
+
+
+def test_v6_ce17_studio_reroll_advances_seed_and_keeps_relative_paths(tmp_path):
+    """V6-CE-17: Studio.reroll_shot() advances seed past brief.seed + place and preserves relative paths in brief.json."""
+    from reelforge.studio.server import RerollShotArgs, Studio
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    asset_dir = proj / "assets"
+    asset_dir.mkdir()
+    clip = asset_dir / "bg.mp4"
+    clip.write_bytes(b"fake")
+    demo = json.loads((Path(__file__).resolve().parents[1] / "reelforge/pipeline/demo_brief.json").read_text(encoding="utf-8"))
+    demo["seed"] = 10
+    demo["hooks"][0]["source"] = {"path": "assets/bg.mp4"}
+    brief_path = proj / "brief.json"
+    brief_path.write_text(json.dumps(demo, indent=2), encoding="utf-8")
+
+    st = Studio(tmp_path)
+    res = st.reroll_shot(RerollShotArgs(project="proj", shot_id="shot-02", rerun=False))
+    # shot-02 is at place=1 (after active hook), so default old seed was 10 + 1 = 11 -> must NOT stay 11!
+    assert res["updated_shot"]["job"]["seed"] != 11
+    saved = json.loads(brief_path.read_text(encoding="utf-8"))
+    # Untouched hook relative path must NOT be rewritten to absolute host path
+    assert saved["hooks"][0]["source"]["path"] == "assets/bg.mp4"
+
+
+def test_v6_ce18_export_found_brief_music_and_honest_v5_lost_features(tmp_path):
+    """V6-CE-18: export.bundle.found() resolves bed_A.wav for Brief.music; lost() and opencut/remotion report v5 features honestly."""
+    from reelforge.export import bundle, opencut_remotion
+    from reelforge.post.master_assembler import BrandOverlay, Chapter, SpeedRampSpec, SplitStreamSpec
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+    matte = tmp_path / "m.mp4"
+    matte.write_bytes(b"fake")
+    demo = json.loads((Path(__file__).resolve().parents[1] / "reelforge/pipeline/demo_brief.json").read_text(encoding="utf-8"))
+    (tmp_path / "brief.json").write_text(json.dumps(demo), encoding="utf-8")
+    (tmp_path / "bed_A.wav").write_bytes(b"RIFF" + b"\x00" * 32)
+    tl_path = tmp_path / "film_A.timeline.json"
+    tl_path.write_text("{}", encoding="utf-8")
+    tl = Timeline(
+        width=360, height=640, fps=24, total_frames=24,
+        cuts=(Cut(id="c1", first=0, last=23, source=clip, matte=matte, speed_ramp=SpeedRampSpec(curve="hero_ramp")),),
+        cards=(Card(text="BG", first=0, last=23, layer="behind_subject"),),
+        split_stream=SplitStreamSpec(source=clip, ratio=0.35),
+        brand=BrandOverlay(watermark_text="RF"),
+        chapters=(Chapter(start_s=0.0, title="Intro"),),
+    )
+    assert bundle.found(tl_path)["stems"]["bed"] == tmp_path / "bed_A.wav"
+
+    lost_notes = json.dumps(bundle.lost(tl, {})).lower()
+    for kw in ("behind_subject", "matte", "speed_ramp", "split_stream", "brand", "chapter"):
+        assert kw in lost_notes, f"missing {kw} in bundle.lost(): {lost_notes}"
+
+    _, oc_lost = opencut_remotion.to_opencut(tl)
+    oc_notes = " ".join(oc_lost).lower()
+    for kw in ("behind_subject", "speed_ramp", "split_stream", "brand", "chapter"):
+        assert kw in oc_notes, f"missing {kw} in opencut lost: {oc_notes}"
+
+    _, rm_lost = opencut_remotion.to_remotion_props(tl)
+    rm_notes = " ".join(rm_lost).lower()
+    for kw in ("speed_ramp", "split_stream", "brand", "chapter"):
+        assert kw in rm_notes, f"missing {kw} in remotion lost: {rm_notes}"
+
+
+def test_v6_ce20_lip_sync_rejects_oob_mouth_roi_cleanly(tmp_path):
+    """V6-CE-20: lip_sync_gate.run_gate rejects out-of-range or inverted mouth_roi cleanly with ValueError."""
+    from reelforge.media import Encoder
+    from reelforge.qa import lip_sync_gate
+
+    vid = tmp_path / "v.mp4"
+    with Encoder(vid, 64, 64, 24, frames=12) as enc:
+        for _ in range(12):
+            enc.write(np.full((64, 64, 3), 120, dtype=np.uint8).tobytes())
+    for bad_roi in ((-0.1, 0.5, 0.5, 0.9), (0.6, 0.5, 0.4, 0.9), (0.1, 0.5, 1.2, 0.9), (0.1, 0.8, 0.5, 0.8)):
+        with pytest.raises(ValueError, match="mouth_roi"):
+            lip_sync_gate.run_gate(vid, mouth_roi=bad_roi)
+
+
+def test_v6_ce21_build_card_masks_expands_slam_and_stagger(tmp_path):
+    """V6-CE-21: stream_bus.build_card_masks expands motion_box for slam (>= 1.35x scale) and stagger."""
+    from reelforge.qa.stream_bus import build_card_masks
+
+    clip = tmp_path / "c.mp4"
+    clip.write_bytes(b"fake")
+    tl_none = Timeline(
+        width=360, height=640, fps=24, total_frames=24,
+        cuts=(Cut(id="c1", first=0, last=23, source=clip),),
+        cards=(Card(text="HELLO", first=0, last=23, position="center", motion="none"),),
+    )
+    tl_slam = Timeline(
+        width=360, height=640, fps=24, total_frames=24,
+        cuts=(Cut(id="c1", first=0, last=23, source=clip),),
+        cards=(Card(text="HELLO", first=0, last=23, position="center", motion="slam"),),
+    )
+    _, _, _, settled_none, _ = build_card_masks(tl_none, 180, 320)[0]
+    _, _, _, _, motion_slam = build_card_masks(tl_slam, 180, 320)[0]
+    assert motion_slam[0] < settled_none[0] and motion_slam[2] > settled_none[2]
+    assert motion_slam[1] < settled_none[1] and motion_slam[3] > settled_none[3]
+
+
+def test_v6_stream_bus_single_pass_matches_individual_gates_and_gradual_cuts(tmp_path):
+    """Single-Pass QA Bus matches individual gate verdicts and scenes.detect_adaptive_cuts supports optional gradual cuts."""
+    from reelforge.clip.scenes import detect_adaptive_cuts
+    from reelforge.media import Encoder
+    from reelforge.qa import hook_gate, stream_bus, structure_gate, visual_rhythm_gate, vqa_gate
+
+    vid = tmp_path / "bus_test.mp4"
+    rng = np.random.default_rng(42)
+    base_a = rng.integers(30, 120, size=(320, 180, 3), dtype=np.uint8)
+    base_b = rng.integers(150, 240, size=(320, 180, 3), dtype=np.uint8)
+    with Encoder(vid, 180, 320, 24, frames=48) as enc:
+        for i in range(48):
+            f = base_a.copy() if i < 24 else base_b.copy()
+            # Keep every frame subtly moving so no false static runs
+            f = np.roll(f, i * 2, axis=1)
+            enc.write(f.tobytes())
+
+    sp = stream_bus.run_gates_single_pass(
+        vid,
+        need_vqa=True, need_structure=True, need_hook=True, need_rhythm=True, need_blueprint=True,
+    )
+    assert sp["vqa"]["verdict"] == vqa_gate.run_gate(vid)["verdict"]
+    assert sp["structure"]["verdict"] == structure_gate.run_gate(vid)["verdict"]
+    assert sp["hook"]["verdict"] == hook_gate.run_gate(vid)["verdict"]
+    assert sp["rhythm"]["verdict"] == visual_rhythm_gate.check_video(vid)["verdict"]
+    assert 24 in sp["bus"]["detected_cuts"]
+    assert 24 in sp["bus"]["blueprint_video"]["cuts"]
+
+    # Gradual dissolve detection (opt-in detect_gradual=True; default False remains bit-exact)
+    dissolve_vid = tmp_path / "dissolve.mp4"
+    with Encoder(dissolve_vid, 128, 128, 24, frames=48) as enc:
+        for i in range(48):
+            if i < 16:
+                f = np.full((128, 128, 3), 25, dtype=np.uint8)
+            elif i < 28:
+                t = (i - 16) / 12.0
+                f = np.full((128, 128, 3), int(25 * (1 - t) + 230 * t), dtype=np.uint8)
+            else:
+                f = np.full((128, 128, 3), 230, dtype=np.uint8)
+            enc.write(f.tobytes())
+    from reelforge.media import probe
+
+    d_info = probe(dissolve_vid)
+    cuts_hard = detect_adaptive_cuts(dissolve_vid, d_info, detect_gradual=False)
+    cuts_grad = detect_adaptive_cuts(dissolve_vid, d_info, detect_gradual=True)
+    assert cuts_hard == []
+    assert any(16 <= c <= 28 for c in cuts_grad), cuts_grad
 

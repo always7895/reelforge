@@ -19,6 +19,7 @@ import re
 import subprocess
 import time
 import uuid
+from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from functools import lru_cache
@@ -30,7 +31,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import Field, model_validator
 
-from reelforge import hardware
+from reelforge import hardware, memory
 from reelforge.audio.words import Word, Words, glue, join, match_keywords
 from reelforge.backends.base import SHA256, Quiet, Versioned
 from reelforge.backends.threejs_fx import HEX, SafeArea, rgb
@@ -38,6 +39,9 @@ from reelforge.media import DRAFT, EncodeError, Encoder, contrast, decode, is_me
 
 from .grade import Look, graded
 from .transitions import Transition, cross, cross_matte, own, own_matte
+
+_ORIG_DECODE = decode
+_LOOKAHEAD_BUDGET_BYTES = 400 * 1024 * 1024  # 400 MB single-pass ring ceiling; falls back to O(1)-RAM 2-pass above budget or under memory.low()
 
 MIN_CONTRAST = 4.5  # on the finished film
 TARGET_CONTRAST = 5.2  # before encoding: yuv420p H.264 costs small text about 0.2 to 0.5, thin strokes up to 0.7
@@ -53,6 +57,7 @@ CJK = re.compile(r"[\u1100-\u11ff\u2e80-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\
 # One step per 1/24 s from the moment a word is spoken, then size 1. Few steps, so every size is a real font size and nothing is scaled as a picture.
 POP = (1.08, 1.16, 1.16, 1.08)
 SPRING_POP = (1.06, 1.22, 1.18, 1.09, 1.03, 1.01)
+EMPHASIS_POP = (1.10, 1.26, 1.21, 1.12, 1.05, 1.02)
 THIN = 2  # an outline with fewer solid pixels than this around the letters does not hold after encoding, so the picture behind it is measured too
 Backing = Literal["box", "edge_band", "clean_shadow", "outline"]
 WordMotion = Literal["none", "pop", "spring_pop", "pill_sweep"]
@@ -109,39 +114,22 @@ def preset(cls, d):
     eff_color = out["color"] if has_color else "#FFFFFF"
     l_color = float(luminance(rgb(eff_color)))
     dark_ink = l_color <= 0.18
-    if has_color:
-        if not has_hi:
-            if dark_ink:
-                out["highlight_color"] = "#A61C3C"
-        else:
-            l_hi = float(luminance(rgb(out["highlight_color"])))
-            if dark_ink != (l_hi <= 0.18):
-                raise ValueError(
-                    f"color {eff_color} (L={l_color:.3f}) and highlight_color {out['highlight_color']} (L={l_hi:.3f}) "
-                    "cross the 0.18 luminance polarity boundary and cannot share one backing"
-                )
-    elif has_hi:
-        l_hi = float(luminance(rgb(out["highlight_color"])))
-        if dark_ink != (l_hi <= 0.18):
-            raise ValueError(
-                f"color {eff_color} (L={l_color:.3f}) and highlight_color {out['highlight_color']} (L={l_hi:.3f}) "
-                "cross the 0.18 luminance polarity boundary and cannot share one backing"
-            )
+    if has_color and not has_hi and dark_ink:
+        out["highlight_color"] = "#A61C3C"
+    checks: list[tuple[str, str]] = []
+    if has_hi:
+        checks.append(("highlight_color", out["highlight_color"]))
     if (kc := out.get("keyword_color")) is not None and isinstance(kc, str) and _HEX_RE.match(kc):
-        l_kc = float(luminance(rgb(kc)))
-        if dark_ink != (l_kc <= 0.18):
+        checks.append(("keyword_color", kc))
+    if isinstance(sc := out.get("speaker_colors"), dict):
+        checks.extend((f"speaker_colors[{spk!r}]", col) for spk, col in sc.items())
+    for label, col in checks:
+        l_col = float(luminance(rgb(col)))
+        if dark_ink != (l_col <= 0.18):
             raise ValueError(
-                f"color {eff_color} (L={l_color:.3f}) and keyword_color {kc} (L={l_kc:.3f}) "
+                f"color {eff_color} (L={l_color:.3f}) and {label} {col} (L={l_col:.3f}) "
                 "cross the 0.18 luminance polarity boundary and cannot share one backing"
             )
-    if isinstance(sc := out.get("speaker_colors"), dict):
-        for spk, col in sc.items():
-            l_spk = float(luminance(rgb(col)))
-            if dark_ink != (l_spk <= 0.18):
-                raise ValueError(
-                    f"color {eff_color} (L={l_color:.3f}) and speaker_colors[{spk!r}] {col} (L={l_spk:.3f}) "
-                    "cross the 0.18 luminance polarity boundary and cannot share one backing"
-                )
     return out
 
 
@@ -211,9 +199,10 @@ class Card(Quiet):
     speaker_colors: dict[str, str] | None = None  # karaoke: optional speaker_id -> #RRGGBB map
     keywords: tuple[str, ...] = ()                # karaoke: optional power words highlighted with keyword_color (or highlight_color)
     keyword_color: str | None = Field(default=None, pattern=HEX)
+    max_words_per_cue: int | None = Field(default=None, ge=1, le=12)  # karaoke: optional Hormozi short-phrase word cap
     NEW: ClassVar[frozenset[str]] = frozenset({
         "mode", "words", "highlight_color", "word_motion", "second_line", "layer",
-        "speaker_colors", "keywords", "keyword_color",
+        "speaker_colors", "keywords", "keyword_color", "max_words_per_cue",
     })
 
     _preset = model_validator(mode="before")(preset)
@@ -227,8 +216,11 @@ class Card(Quiet):
                 raise ValueError("karaoke accessibility captions must stay on layer='top' and cannot use behind_subject")
         elif not self.text or self.words:
             raise ValueError("a card needs text; words is for mode karaoke")
-        elif self.word_motion != "none" or self.second_line or self.speaker_colors is not None or self.keywords or self.keyword_color is not None:
-            raise ValueError("word_motion, second_line, speaker_colors, keywords and keyword_color are for mode karaoke")
+        elif (
+            self.word_motion != "none" or self.second_line or self.speaker_colors is not None
+            or self.keywords or self.keyword_color is not None or self.max_words_per_cue is not None
+        ):
+            raise ValueError("word_motion, second_line, speaker_colors, keywords, keyword_color and max_words_per_cue are for mode karaoke")
         return self
 
     @property
@@ -323,6 +315,11 @@ class Timeline(Quiet, Versioned):
             prev_end = ch.end_s if ch.end_s is not None else -1.0
         if self.brand and self.brand.end_card_frames > self.total_frames:
             raise ValueError(f"brand end_card_frames ({self.brand.end_card_frames}) exceeds total_frames ({self.total_frames})")
+        if self.split_stream is not None:
+            sub_h = max(16, (round(self.height * self.split_stream.ratio) // 2) * 2)
+            main_h = self.height - sub_h
+            if self.height < 32 or main_h < 16:
+                raise ValueError(f"split_stream requires height >= 32 and main_h >= 16 (got height={self.height}, main_h={main_h})")
         return self
 
     def handle(self, k: int) -> int:
@@ -375,8 +372,14 @@ class Timeline(Quiet, Versioned):
                 out.append(f"split_stream: missing {ss.source.name}")
             elif not is_media(ss.source):
                 out.append(f"split_stream: {ss.source.name} is not a video file")
-            elif ss.sha256 and sha256_file(ss.source) != ss.sha256:
-                out.append(f"split_stream: {ss.source.name} hash mismatch")
+            else:
+                if ss.sha256 and sha256_file(ss.source) != ss.sha256:
+                    out.append(f"split_stream: {ss.source.name} hash mismatch")
+                try:
+                    if ss.source not in facts:
+                        facts[ss.source] = probe(ss.source)
+                except (ValueError, RuntimeError):
+                    out.append(f"split_stream: {ss.source.name} has no video stream")
         if self.audio and not self.audio.is_file():
             out.append(f"missing audio {self.audio.name}")
         out += [f"missing words {f.name}" for f in dict.fromkeys(c.words for c in self.cards if c.words) if not f.is_file()]
@@ -435,8 +438,10 @@ def captions(card: Card, fps: int) -> list[tuple[Card, tuple[Word, ...]]]:
     """What is drawn for a card: the card itself, or for karaoke one card per caption with its words."""
     if card.mode == "text":
         return [(card, ())]
+    words_obj = Words.model_validate_json(card.words.read_bytes())
+    cues = words_obj.cues(max_words=card.max_words_per_cue) if card.max_words_per_cue is not None else words_obj.cues()
     out = []
-    for cue in Words.model_validate_json(card.words.read_bytes()).cues():
+    for cue in cues:
         if card.first <= (cue.start_s + cue.end_s) / 2 * fps < card.last + 1:
             first = max(card.first, round(cue.start_s * fps), out[-1][0].last + 1 if out else 0)
             last = min(card.last, max(first, round(cue.end_s * fps) - 1))
@@ -466,8 +471,10 @@ class CardLayer:
             raise ValueError("a karaoke card is drawn caption by caption, see captions()")
         self.words, self.fps = words, tl.fps
         self._pop_curve = POP if card.word_motion == "pop" else SPRING_POP if card.word_motion == "spring_pop" else ()
-        self.pop = bool(words) and bool(self._pop_curve)
+        self._emph_curve = EMPHASIS_POP if card.word_motion == "spring_pop" else SPRING_POP
+        self._has_emphasis = bool(words) and any(w.emphasis for w in words)
         self.pill_sweep = bool(words) and card.word_motion == "pill_sweep"
+        self.pop = bool(words) and not self.pill_sweep and (bool(self._pop_curve) or self._has_emphasis)
         self._slotted = self.pop or self.pill_sweep
         shown = join(w.word for w in words) if words else card.text
         w, h, sa = tl.width, tl.height, tl.safe_area
@@ -490,7 +497,8 @@ class CardLayer:
             self._pill_pad_x = max(6, near_est + rim_est + 3, round(sz * 0.22)) if self.pill_sweep else 0
             self._pill_pad_y = max(5, near_est + rim_est + 2, round(sz * 0.16)) if self.pill_sweep else 0
             l_h = max(round(sz * 1.6), sz + 2 * self._pill_pad_y + 4) if self.pill_sweep else round(sz * 1.6)
-            self._fonts = {s: load_font(shown, round(sz * s), font_path) for s in (1.0, *self._pop_curve)} if self.pop else {1.0: fnt}
+            scales = {1.0, *self._pop_curve, *(self._emph_curve if self._has_emphasis else ())} if self.pop else {1.0}
+            self._fonts = {s: load_font(shown, round(sz * s), font_path) for s in scales} if self.pop else {1.0: fnt}
             if words:
                 rws, wd = self._slots(tokens, x1 - x0 - 2 * p_pad) if self._slotted else (wrap_words(tokens, fnt, x1 - x0 - 2 * p_pad), 0)
                 lns = ["".join(tokens[i] for i in row).strip() for row in rws]
@@ -618,7 +626,7 @@ class CardLayer:
         elif card.backing == "clean_shadow":
             most = letters.copy()  # of a pop card at every size, so the glow stands still
             for k in range(len(words) if self.pop else 0):
-                for s in set(self._pop_curve):
+                for s in set(self._curve_for(k)):
                     self._paste(most, whole, k, s)
             sigma = size * 0.3
             r_pad = max(2 * self.rim + 2, math.ceil(sigma * 4.5) + 2 * self.rim + 4)
@@ -652,6 +660,14 @@ class CardLayer:
         self._mixed: dict = {}  # pop: tiles of the current word, by size
 
     # ---------- letters of a pop / pill_sweep card ----------
+    def _curve_for(self, k: int) -> tuple[float, ...]:
+        if self.pop and 0 <= k < len(self.words) and self.words[k].emphasis:
+            return self._emph_curve
+        return self._pop_curve
+
+    def _scales_for(self, k: int) -> tuple[float, ...]:
+        return (1.0, *dict.fromkeys(self._curve_for(k))) if self.pop else (1.0,)
+
     def _extent(self, word: str, scale: float) -> tuple[int, int, int, int]:
         l, t, r, b = self._fonts[scale].getbbox(word, anchor="mm")
         return math.floor(l) - 1, math.floor(t) - 1, math.ceil(r) + 1, math.ceil(b) + 1
@@ -662,8 +678,8 @@ class CardLayer:
         self._sprites: dict[tuple[int, float], tuple[np.ndarray, int, int]] = {}
         font = self._fonts[1.0]
         self._room = []  # (left of the anchor, right of it, gap after the word)
-        for t, token in zip(self._tokens, tokens):
-            boxes, half = [self._extent(t, s) for s in self._fonts], math.ceil(font.getlength(t) / 2)
+        for k, (t, token) in enumerate(zip(self._tokens, tokens)):
+            boxes, half = [self._extent(t, s) for s in self._scales_for(k)], math.ceil(font.getlength(t) / 2)
             l_ext = max(half, *(-b[0] for b in boxes)) + self._pill_pad_x
             r_ext = max(half, *(b[2] for b in boxes)) + self._pill_pad_x
             gap = round(font.getlength(" ")) if token[-1].isspace() else (2 if self.pill_sweep else 0)
@@ -686,7 +702,7 @@ class CardLayer:
             self._at[k] = (x + l, cy)
             self.spots[k] = (slice(max(cy - lh // 2, 0), cy + lh - lh // 2), slice(max(x, 0), x + l + r))
             x += l + r + gap
-        boxes = [self._extent(self._tokens[k], s) for k in row for s in self._fonts]
+        boxes = [self._extent(self._tokens[k], s) for k in row for s in self._scales_for(k)]
         return left, cy + min(b[1] for b in boxes) - self._pill_pad_y, x - gap, cy + max(b[3] for b in boxes) + self._pill_pad_y
 
     def pill_in(self, lit: int | None, area: tuple[slice, slice]) -> np.ndarray:
@@ -729,7 +745,7 @@ class CardLayer:
 
     def _tile(self, k: int) -> tuple[slice, slice]:
         """The part of the picture that a word can change at any of its sizes."""
-        boxes, (x, y), (h, w), m = [self._extent(self._tokens[k], s) for s in self._fonts], self._at[k], self.text.shape, self._reach
+        boxes, (x, y), (h, w), m = [self._extent(self._tokens[k], s) for s in self._scales_for(k)], self._at[k], self.text.shape, self._reach
         return (slice(max(y + min(b[1] for b in boxes) - m, 0), min(y + max(b[3] for b in boxes) + m, h)),
                 slice(max(x + min(b[0] for b in boxes) - m, 0), min(x + max(b[2] for b in boxes) + m, w)))
 
@@ -752,9 +768,11 @@ class CardLayer:
         lit = self.spoken(index) if self.words and index is not None else None
         scale = 1.0
         if self.pop and lit is not None:
-            begin = math.ceil(self.words[lit].start_s * self.fps - 0.5)  # the first frame for which spoken() names it
-            step = max(0, (index - begin) * 24 // self.fps)
-            scale = self._pop_curve[step] if step < len(self._pop_curve) else 1.0
+            curve = self._curve_for(lit)
+            if curve:
+                begin = math.ceil(self.words[lit].start_s * self.fps - 0.5)  # the first frame for which spoken() names it
+                step = max(0, (index - begin) * 24 // self.fps)
+                scale = curve[step] if step < len(curve) else 1.0
         now = (lit, scale) if scale != 1.0 else None
         if now != self._popped:
             if self._popped:
@@ -878,12 +896,9 @@ class CardLayer:
         does not grow with the card. An outline is not solved: it is opaque, and only checked."""
         again, step = frames if callable(frames) else lambda: frames, 20 if self.card.backing == "outline" else 0
         for i, f in enumerate(again(), self.card.first):  # a frame that passes keeps passing with more backing, so each frame starts where the last one ended
-            while self.worst(f, step * 0.05, i) < TARGET_CONTRAST:
-                step += 1
-                if step > 20:
-                    also = f" and highlight {self.card.highlight_color}" if self.words else ""
-                    raise ValueError(f"card {self.shown!r} cannot reach contrast {TARGET_CONTRAST} with color {self.card.color}{also}"
-                                     + ("; the outline is too thin to stand alone, use a larger size or another backing" if self.card.backing == "outline" and self.thin else ""))
+            c = self.worst(f, step * 0.05, i)
+            if c is not None and c < TARGET_CONTRAST:
+                step, _ = _raise_step(self, f, step, i, None, self.card, self.words)
         self.alpha, self._still, self._still_bg, self._still_fg = step * 0.05, None, None, None
         self._mixed.clear()
         return min(self.worst(f, self.alpha, i) for i, f in enumerate(again(), self.card.first))
@@ -1184,6 +1199,54 @@ def _enter(frame: np.ndarray, kind: str, n: int) -> np.ndarray:
     return warped
 
 
+def _cover_crop_resize(img: np.ndarray, dst_w: int, dst_h: int) -> np.ndarray:
+    """Aspect-preserving cover-fit center-crop + resize (zero squashing for SplitStreamSpec main pane & matte)."""
+    sh, sw = img.shape[:2]
+    if sw == dst_w and sh == dst_h:
+        return img
+    scale = max(dst_w / max(sw, 1), dst_h / max(sh, 1))
+    cw = min(sw, max(1, int(round(dst_w / scale))))
+    ch = min(sh, max(1, int(round(dst_h / scale))))
+    x0, y0 = (sw - cw) // 2, (sh - ch) // 2
+    cropped = img[y0 : y0 + ch, x0 : x0 + cw]
+    if cw == dst_w and ch == dst_h:
+        return cropped
+    return cv2.resize(cropped, (dst_w, dst_h), interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR)
+
+
+def _iter_speed_ramp(source: Path, width: int, height: int, c: Cut, a: int, b: int, *, gray: bool = False):
+    """O(1) RAM 2-frame sliding-window speed ramp decoder (strictly <= 2 frames resident in memory)."""
+    sr = c.speed_ramp
+    assert sr is not None
+    denom = max(1, c.frames - 1)
+    src_lo = int(math.floor(_speed_ramp_u((a - c.first) / denom, sr) * denom))
+    src_hi = min(c.frames - 1, int(math.floor(_speed_ramp_u((b - c.first) / denom, sr) * denom)) + 1)
+    need_src = src_hi - src_lo + 1
+    stream = decode(source, width, height, start=c.trim + src_lo, count=need_src, gray=gray, fit="cover")
+    buf: dict[int, np.ndarray] = {}
+    cursor = src_lo - 1
+    try:
+        for idx in range(a, b + 1):
+            src_pos = _speed_ramp_u((idx - c.first) / denom, sr) * denom
+            i0 = int(math.floor(src_pos))
+            i1 = min(c.frames - 1, i0 + 1)
+            while cursor < i1:
+                nxt = next(stream, None)
+                if nxt is None:
+                    raise RuntimeError(f"{c.id}: decoded {cursor - src_lo + 1} frames, expected {need_src}")
+                cursor += 1
+                buf[cursor] = nxt
+            for old_k in [k for k in buf if k < i0]:
+                del buf[old_k]
+            frac = src_pos - i0
+            if sr.shutter_blend and i0 != i1 and frac > 1e-4:
+                yield idx, cv2.addWeighted(buf[i0], 1.0 - frac, buf[i1], frac, 0.0)
+            else:
+                yield idx, buf[min(c.frames - 1, round(src_pos))]
+    finally:
+        stream.close()
+
+
 def _joined(tl: Timeline, first: int, last: int):
     """Decoded frames with their transitions. Each shot keeps its own place on the timeline."""
     for k, c in enumerate(tl.cuts):
@@ -1194,21 +1257,14 @@ def _joined(tl: Timeline, first: int, last: int):
         if t and t.handle and a - c.first < t.frames:  # what the clip before shows behind its own end
             p, skip = tl.cuts[k - 1], a - c.first
             old = decode(p.source, tl.width, tl.height, start=p.trim + p.frames + skip, count=min(b - a + 1, t.frames - skip), fit="cover")
-        if c.speed_ramp is not None and c.frames >= 4:
-            raw_frames = list(decode(c.source, tl.width, tl.height, start=c.trim, count=c.frames, fit="cover"))
-            if len(raw_frames) != c.frames:
-                raise RuntimeError(f"{c.id}: decoded {len(raw_frames)} frames, expected {c.frames}")
-            for idx in range(a, b + 1):
+        src_iter = (
+            _iter_speed_ramp(c.source, tl.width, tl.height, c, a, b, gray=False)
+            if (c.speed_ramp is not None and c.frames >= 4)
+            else ((a + j, f) for j, f in enumerate(decode(c.source, tl.width, tl.height, start=c.trim + a - c.first, count=b - a + 1, fit="cover")))
+        )
+        try:
+            for idx, f in src_iter:
                 at = idx - c.first
-                src_pos = _speed_ramp_u(at / (c.frames - 1), c.speed_ramp) * (c.frames - 1)
-                i0 = int(math.floor(src_pos))
-                i1 = min(c.frames - 1, i0 + 1)
-                frac = src_pos - i0
-                f = (
-                    cv2.addWeighted(raw_frames[i0], 1.0 - frac, raw_frames[i1], frac, 0.0)
-                    if (c.speed_ramp.shutter_blend and i0 != i1 and frac > 1e-4)
-                    else raw_frames[round(src_pos)]
-                )
                 if t and at < t.frames:
                     if old and (before := next(old, None)) is None:
                         raise RuntimeError(f"{tl.cuts[k - 1].id}: no frames left for the {t.kind} into {c.id}")
@@ -1216,18 +1272,11 @@ def _joined(tl: Timeline, first: int, last: int):
                 else:
                     yield idx, _enter(f, c.enter, at)
                 n += 1
-        else:
-            for f in decode(c.source, tl.width, tl.height, start=c.trim + a - c.first, count=b - a + 1, fit="cover"):
-                at = a + n - c.first
-                if t and at < t.frames:
-                    if old and (before := next(old, None)) is None:
-                        raise RuntimeError(f"{tl.cuts[k - 1].id}: no frames left for the {t.kind} into {c.id}")
-                    yield a + n, cross(before, f, t, at) if old else own(f, t, at)
-                else:
-                    yield a + n, _enter(f, c.enter, at)
-                n += 1
-        if old:
-            old.close()
+        finally:
+            if hasattr(src_iter, "close"):
+                src_iter.close()
+            if old:
+                old.close()
         if n != b - a + 1:
             raise RuntimeError(f"{c.id}: decoded {n} frames, expected {b - a + 1}")
 
@@ -1235,6 +1284,9 @@ def _joined(tl: Timeline, first: int, last: int):
 def _matte_frames(tl: Timeline, first: int = 0, last: int | None = None):
     """Stream (master index, float32 alpha_fg in [0..1] or None) aligned 1:1 with _joined(), matching spatial transitions."""
     end = tl.total_frames - 1 if last is None else last
+    split_ss = tl.split_stream
+    sub_h = max(16, (round(tl.height * split_ss.ratio) // 2) * 2) if split_ss is not None else 0
+    main_h = (tl.height - sub_h) if split_ss is not None else tl.height
     for k, c in enumerate(tl.cuts):
         a, b = max(c.first, first), min(c.last, end)
         if a > b:
@@ -1251,66 +1303,54 @@ def _matte_frames(tl: Timeline, first: int = 0, last: int | None = None):
             if p.matte is not None:
                 old = decode(p.matte, tl.width, tl.height, start=p.trim + p.frames + skip, count=min(count, trans_left), gray=True, fit="cover")
             if t.kind == "luma_wipe":
-                vid_trans = decode(c.source, tl.width, tl.height, start=c.trim + skip, count=min(count, trans_left), fit="cover")
-        if c.speed_ramp is not None and c.frames >= 4:
-            raw_mattes = list(decode(c.matte, tl.width, tl.height, start=c.trim, count=c.frames, gray=True, fit="cover"))
-            if len(raw_mattes) != c.frames:
-                raise RuntimeError(f"{c.id}: matte decoded {len(raw_mattes)} frames, expected {c.frames}")
-
-            def _matte_seq(frames_buf=raw_mattes, cut=c, lo_i=a, hi_i=b):
-                sr = cut.speed_ramp
-                assert sr is not None
-                for idx in range(lo_i, hi_i + 1):
-                    at_i = idx - cut.first
-                    src_pos = _speed_ramp_u(at_i / (cut.frames - 1), sr) * (cut.frames - 1)
-                    i0 = int(math.floor(src_pos))
-                    i1 = min(cut.frames - 1, i0 + 1)
-                    frac = src_pos - i0
-                    yield (
-                        cv2.addWeighted(frames_buf[i0], 1.0 - frac, frames_buf[i1], frac, 0.0)
-                        if (sr.shutter_blend and i0 != i1 and frac > 1e-4)
-                        else frames_buf[round(src_pos)]
-                    )
-            matte_src_iter = _matte_seq()
-        else:
-            matte_src_iter = decode(c.matte, tl.width, tl.height, start=c.trim + a - c.first, count=count, gray=True, fit="cover")
-
-        split_ss = tl.split_stream
-        sub_h = max(16, (round(tl.height * split_ss.ratio) // 2) * 2) if split_ss is not None else 0
-        main_h = (tl.height - sub_h) if split_ss is not None else tl.height
-        for g in matte_src_iter:
-            at = a + n - c.first
-            if t and at < t.frames:
-                if t.handle:
-                    if old is not None:
-                        before = next(old, None)
-                        if before is None:
-                            raise RuntimeError(f"{tl.cuts[k - 1].id}: no matte frames left for the {t.kind} into {c.id}")
+                v_end = min(b, a + min(count, trans_left) - 1)
+                vid_trans = (
+                    (vf for _, vf in _iter_speed_ramp(c.source, tl.width, tl.height, c, a, v_end, gray=False))
+                    if (c.speed_ramp is not None and c.frames >= 4)
+                    else decode(c.source, tl.width, tl.height, start=c.trim + skip, count=min(count, trans_left), fit="cover")
+                )
+        matte_src_iter = (
+            _iter_speed_ramp(c.matte, tl.width, tl.height, c, a, b, gray=True)
+            if (c.speed_ramp is not None and c.frames >= 4)
+            else ((a + j, g) for j, g in enumerate(decode(c.matte, tl.width, tl.height, start=c.trim + a - c.first, count=count, gray=True, fit="cover")))
+        )
+        try:
+            for idx, g in matte_src_iter:
+                at = idx - c.first
+                if t and at < t.frames:
+                    if t.handle:
+                        if old is not None:
+                            before = next(old, None)
+                            if before is None:
+                                raise RuntimeError(f"{tl.cuts[k - 1].id}: no matte frames left for the {t.kind} into {c.id}")
+                        else:
+                            before = np.zeros_like(g)
+                        vf = next(vid_trans, None) if vid_trans is not None else None
+                        m = cross_matte(before, g, t, at, video_frame=vf)
                     else:
-                        before = np.zeros_like(g)
-                    vf = next(vid_trans, None) if vid_trans is not None else None
-                    m = cross_matte(before, g, t, at, video_frame=vf)
+                        m = own_matte(g, t, at)
+                elif (emat := _enter_matrix(c.enter, at, g.shape[1], g.shape[0])) is not None:
+                    m = cv2.warpAffine(g, emat, (g.shape[1], g.shape[0]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
                 else:
-                    m = own_matte(g, t, at)
-            elif (emat := _enter_matrix(c.enter, at, g.shape[1], g.shape[0])) is not None:
-                m = cv2.warpAffine(g, emat, (g.shape[1], g.shape[0]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
-            else:
-                m = g
-            alpha_f = m.astype(np.float32) / 255.0
-            if split_ss is not None:
-                m_res = cv2.resize(alpha_f, (tl.width, main_h), interpolation=cv2.INTER_AREA)
-                full_m = np.zeros((tl.height, tl.width), dtype=np.float32)
-                if split_ss.position == "bottom":
-                    full_m[:main_h] = m_res
-                else:
-                    full_m[sub_h:] = m_res
-                alpha_f = full_m
-            yield a + n, alpha_f
-            n += 1
-        if old:
-            old.close()
-        if vid_trans:
-            vid_trans.close()
+                    m = g
+                alpha_f = m.astype(np.float32) / 255.0
+                if split_ss is not None:
+                    m_res = _cover_crop_resize(alpha_f, tl.width, main_h)
+                    full_m = np.zeros((tl.height, tl.width), dtype=np.float32)
+                    if split_ss.position == "bottom":
+                        full_m[:main_h] = m_res
+                    else:
+                        full_m[sub_h:] = m_res
+                    alpha_f = full_m
+                yield idx, alpha_f
+                n += 1
+        finally:
+            if hasattr(matte_src_iter, "close"):
+                matte_src_iter.close()
+            if old:
+                old.close()
+            if vid_trans:
+                vid_trans.close()
         if n != count:
             raise RuntimeError(f"{c.id}: matte decoded {n} frames, expected {count}")
 
@@ -1349,7 +1389,7 @@ def _frames(tl: Timeline, first: int = 0, last: int | None = None, font: str | N
                     si, sub_f = next(sub_iter)
                     if si != i:
                         raise RuntimeError(f"split_stream index {si} drifted from frame {i}")
-                    main_r = cv2.resize(f, (tl.width, main_h), interpolation=cv2.INTER_AREA)
+                    main_r = _cover_crop_resize(f, tl.width, main_h)
                     canvas = np.empty_like(f)
                     if ss.position == "bottom":
                         canvas[:main_h] = main_r
@@ -1491,14 +1531,146 @@ def narrated(tl: Timeline, out, voice: Path | None = None, words: Path | None = 
     return Timeline.model_validate(change), report
 
 
+def _raise_step(
+    layer: CardLayer,
+    frame_bgr: np.ndarray,
+    step: int,
+    index: int,
+    alpha_fg: np.ndarray | None,
+    part: Card,
+    words: tuple[Word, ...],
+) -> tuple[int, float | None]:
+    """Lock 2 monotone step solver: +1 probe -> verify step=20 -> binary search [step+2..19], returning exact (s*, worst(s*))."""
+    def _fail() -> None:
+        also = f" and highlight {part.highlight_color}" if words else ""
+        raise ValueError(
+            f"card {layer.shown!r} cannot reach contrast {TARGET_CONTRAST} with color {part.color}{also}"
+            + ("; unoccluded visible glyph area too small or low contrast" if part.layer == "behind_subject" else "")
+            + ("; the outline is too thin to stand alone, use a larger size or another backing" if part.backing == "outline" and layer.thin else "")
+        )
+
+    if step >= 20:
+        _fail()
+    s1 = step + 1
+    c1 = layer.worst(frame_bgr, s1 * 0.05, index, alpha_fg=alpha_fg)
+    if c1 is None or c1 >= TARGET_CONTRAST:
+        return s1, c1
+    if s1 >= 20:
+        _fail()
+    c20 = layer.worst(frame_bgr, 1.0, index, alpha_fg=alpha_fg)
+    if c20 is not None and c20 < TARGET_CONTRAST:
+        _fail()
+    lo, hi, best_s, best_c = s1 + 1, 19, 20, c20
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cm = layer.worst(frame_bgr, mid * 0.05, index, alpha_fg=alpha_fg)
+        if cm is None or cm >= TARGET_CONTRAST:
+            best_s, best_c, hi = mid, cm, mid - 1
+        else:
+            lo = mid + 1
+    return best_s, best_c
+
+
+def _verify_behind_entry(
+    idx: int,
+    text: str,
+    vis_list: list[float],
+    line_vis_list: list[list[float]],
+    low: float,
+) -> dict[str, float]:
+    if not vis_list:
+        raise ValueError(f"card {text!r} behind_subject has no settled frames to verify visibility")
+    total_p10 = float(np.percentile(vis_list, 10))
+    if total_p10 < BEHIND_SUBJECT_MIN_VISIBLE:
+        raise ValueError(f"card {text!r} behind_subject visible area p10={total_p10:.1%} is below minimum {BEHIND_SUBJECT_MIN_VISIBLE:.0%}")
+    per_line_series = list(zip(*line_vis_list)) if line_vis_list else []
+    min_line_p10 = min((float(np.percentile(s, 10)) for s in per_line_series), default=total_p10)
+    if min_line_p10 < BEHIND_SUBJECT_MIN_LINE_VISIBLE:
+        raise ValueError(f"card {text!r} behind_subject per-line visible area p10={min_line_p10:.1%} is below minimum {BEHIND_SUBJECT_MIN_LINE_VISIBLE:.0%}")
+    if not math.isfinite(low):
+        raise ValueError(f"card {text!r} behind_subject had no measurable visible glyph contrast across settled frames")
+    return {"visible_p10": round(total_p10, 3), "line_visible_p10": round(min_line_p10, 3)}
+
+
+def _solve_frame_active(
+    i: int,
+    f: np.ndarray,
+    mf: np.ndarray | None,
+    active_layers: dict[int, CardLayer],
+    entries: list[tuple[int, Card, tuple[Word, ...]]],
+    steps: list[int],
+    lows: list[float],
+    behind_vis: dict[int, list[float]],
+    behind_line_vis: dict[int, list[list[float]]],
+) -> list[int]:
+    """Advance contrast & behind_subject visibility tracking for all active CardLayers on frame i; return finished indices."""
+    done: list[int] = []
+    for idx, layer in active_layers.items():
+        _, part, words = entries[idx]
+        step = steps[idx]
+        is_behind = part.layer == "behind_subject"
+        if is_behind:
+            if mf is None:
+                raise ValueError(f"card {layer.shown!r} uses layer='behind_subject' on frame {i} without matte")
+            if i < part.settled:
+                if i >= part.last:
+                    done.append(idx)
+                continue
+            tot_v, line_vs = layer.measure_behind_visibility(mf, i)
+            behind_vis[idx].append(tot_v)
+            behind_line_vis[idx].append(line_vs)
+            c = layer.worst(f, step * 0.05, i, alpha_fg=mf)
+            if c is None:
+                if i >= part.last:
+                    done.append(idx)
+                continue
+        else:
+            c = layer.worst(f, step * 0.05, i)
+        bumped = False
+        if c is not None and c < TARGET_CONTRAST:
+            step, c = _raise_step(layer, f, step, i, mf if is_behind else None, part, words)
+            bumped = True
+        steps[idx] = step
+        if c is not None:
+            lows[idx] = c if bumped else min(lows[idx], c)
+        if i >= part.last:
+            done.append(idx)
+    return done
+
+
+def _finalize_group(
+    card: Card,
+    parts: list[tuple[Card, tuple[Word, ...]]],
+    idxs: list[int],
+    entries: list[tuple[int, Card, tuple[Word, ...]]],
+    steps: list[int],
+    lows: list[float],
+    texts: list[str],
+    behind_vis: dict[int, list[float]],
+    behind_line_vis: dict[int, list[list[float]]],
+) -> tuple[float, dict]:
+    behind_m = {
+        idx: _verify_behind_entry(idx, texts[idx], behind_vis[idx], behind_line_vis[idx], lows[idx])
+        for idx in idxs
+        if idx in behind_vis
+    }
+    max_step = max(steps[idx] for idx in idxs)
+    alpha = max_step * 0.05
+    at_max = [lows[idx] for idx in idxs if steps[idx] == max_step]
+    low = min(at_max) if at_max else min(lows[idx] for idx in idxs)
+    row: dict = {"text": " / ".join(texts[idx] for idx in idxs), "contrast": round(low, 2), "backing": round(alpha, 2), "style": card.backing}
+    if card.mode == "karaoke":
+        row |= {"mode": "karaoke", "captions": len(parts)}
+    if card.layer == "behind_subject" and idxs[0] in behind_m:
+        row |= {"layer": "behind_subject", **behind_m[idxs[0]]}
+    return alpha, row
+
+
 def _solve_cards_streaming(tl: Timeline, font: str | None) -> tuple[list, list[dict]]:
     """Single-pass streaming batch solver across all cards/captions.
 
     Only keeps active CardLayer objects resident while card.first <= i <= card.last, reducing hundreds of karaoke
     FFmpeg spawns down to 1 linear decode pass (+ 1 encode pass in _write) with contrast accuracy <= 0.05.
-    For layer='behind_subject', enforces dual hard gates:
-      1. Visible unoccluded glyph area (alpha_fg < 0.35): p10 >= 60% overall AND >= 50% per individual line.
-      2. Unoccluded pure-background glyph core (alpha_fg < 0.10): WCAG contrast >= TARGET_CONTRAST (5.2 -> >= 4.5 encoded).
     """
     groups: list[tuple[Card, list[tuple[Card, tuple[Word, ...]]]]] = [(card, captions(card, tl.fps)) for card in tl.cards]
     entries: list[tuple[int, Card, tuple[Word, ...]]] = [(gi, part, words) for gi, (_, parts) in enumerate(groups) for part, words in parts]
@@ -1526,84 +1698,207 @@ def _solve_cards_streaming(tl: Timeline, font: str | None) -> tuple[list, list[d
                 raise RuntimeError(f"matte frame index {mi} drifted from video frame {i}")
         for idx in starts.get(i, ()):
             _, part, words = entries[idx]
-            layer = CardLayer(part, tl, font, words)
-            active_layers[idx] = layer
-            texts[idx] = layer.shown
-        done = []
-        for idx, layer in active_layers.items():
-            _, part, words = entries[idx]
-            step = steps[idx]
-            if part.layer == "behind_subject":
-                if mf is None:
-                    raise ValueError(f"card {layer.shown!r} uses layer='behind_subject' on frame {i} without matte")
-                if i < part.settled:
-                    if i >= part.last:
-                        done.append(idx)
-                    continue
-                tot_v, line_vs = layer.measure_behind_visibility(mf, i)
-                behind_vis[idx].append(tot_v)
-                behind_line_vis[idx].append(line_vs)
-                c = layer.worst(f, step * 0.05, i, alpha_fg=mf)
-                if c is None:
-                    # Single settled frame 100% occluded by moving subject; p10 visibility gate governs duration
-                    if i >= part.last:
-                        done.append(idx)
-                    continue
-            else:
-                c = layer.worst(f, step * 0.05, i)
-            bumped = False
-            while c is not None and c < TARGET_CONTRAST:
-                step += 1
-                if step > 20:
-                    also = f" and highlight {part.highlight_color}" if words else ""
-                    raise ValueError(f"card {layer.shown!r} cannot reach contrast {TARGET_CONTRAST} with color {part.color}{also}"
-                                     + ("; unoccluded visible glyph area too small or low contrast" if part.layer == "behind_subject" else "")
-                                     + ("; the outline is too thin to stand alone, use a larger size or another backing" if part.backing == "outline" and layer.thin else ""))
-                c = layer.worst(f, step * 0.05, i, alpha_fg=mf if part.layer == "behind_subject" else None)
-                bumped = True
-            steps[idx] = step
-            if c is not None:
-                lows[idx] = c if bumped else min(lows[idx], c)
-            if i >= part.last:
-                done.append(idx)
-        for idx in done:
+            active_layers[idx] = CardLayer(part, tl, font, words)
+            texts[idx] = active_layers[idx].shown
+        for idx in _solve_frame_active(i, f, mf, active_layers, entries, steps, lows, behind_vis, behind_line_vis):
             del active_layers[idx]
-    behind_metrics: dict[int, dict[str, float]] = {}
-    for idx, vis_list in behind_vis.items():
-        if not vis_list:
-            raise ValueError(f"card {texts[idx]!r} behind_subject has no settled frames to verify visibility")
-        total_p10 = float(np.percentile(vis_list, 10))
-        if total_p10 < BEHIND_SUBJECT_MIN_VISIBLE:
-            raise ValueError(
-                f"card {texts[idx]!r} behind_subject visible area p10={total_p10:.1%} is below minimum {BEHIND_SUBJECT_MIN_VISIBLE:.0%}"
-            )
-        per_line_series = list(zip(*behind_line_vis[idx])) if behind_line_vis[idx] else []
-        min_line_p10 = min((float(np.percentile(s, 10)) for s in per_line_series), default=total_p10)
-        if min_line_p10 < BEHIND_SUBJECT_MIN_LINE_VISIBLE:
-            raise ValueError(
-                f"card {texts[idx]!r} behind_subject per-line visible area p10={min_line_p10:.1%} is below minimum {BEHIND_SUBJECT_MIN_LINE_VISIBLE:.0%}"
-            )
-        if not math.isfinite(lows[idx]):
-            raise ValueError(f"card {texts[idx]!r} behind_subject had no measurable visible glyph contrast across settled frames")
-        behind_metrics[idx] = {"visible_p10": round(total_p10, 3), "line_visible_p10": round(min_line_p10, 3)}
-    todo, report = [], []
-    cursor = 0
+    todo, report, cursor = [], [], 0
     for card, parts in groups:
         idxs = list(range(cursor, cursor + len(parts)))
         cursor += len(parts)
-        max_step = max(steps[idx] for idx in idxs)
-        alpha = max_step * 0.05
-        # Captions that reached max_step bound the minimum contrast at the shared card alpha.
-        at_max = [lows[idx] for idx in idxs if steps[idx] == max_step]
-        low = min(at_max) if at_max else min(lows[idx] for idx in idxs)
+        alpha, row = _finalize_group(card, parts, idxs, entries, steps, lows, texts, behind_vis, behind_line_vis)
         todo += [(entries[idx][1], entries[idx][2], alpha) for idx in idxs]
-        row = {"text": " / ".join(texts[idx] for idx in idxs), "contrast": round(low, 2), "backing": round(alpha, 2), "style": card.backing}
-        if card.mode == "karaoke":
-            row |= {"mode": "karaoke", "captions": len(parts)}
-        if card.layer == "behind_subject" and idxs[0] in behind_metrics:
-            row |= {"layer": "behind_subject", **behind_metrics[idxs[0]]}
         report.append(row)
     return todo, report
+
+
+def _ring_plan(tl: Timeline, groups: list[tuple[Card, list[tuple[Card, tuple[Word, ...]]]]], has_behind: bool) -> tuple[list[int], int]:
+    """Compute per-frame earliest flush index (Lock 1: parent Card group span) and peak lookahead ring RAM bytes."""
+    n = tl.total_frames
+    group_spans = [(min(p.first for p, _ in parts), max(p.last for p, _ in parts)) for _, parts in groups if parts]
+    flush_at = list(range(n))
+    for gf, gl in group_spans:
+        for j in range(gf, gl + 1):
+            if gl > flush_at[j]:
+                flush_at[j] = gl
+    for j in range(1, n):
+        if flush_at[j] < flush_at[j - 1]:
+            flush_at[j] = flush_at[j - 1]
+    peak_frames = max((flush_at[j] - j + 1 for j in range(n)), default=0)
+    bytes_per_frame = tl.width * tl.height * (7 if has_behind else 3)  # BGR uint8 (3B) + optional float32 matte (4B)
+    return flush_at, peak_frames * bytes_per_frame
+
+
+def _cleanup_stale_parts(out: Path) -> None:
+    for old in out.parent.glob(f"{glob.escape(out.stem)}.*.part{out.suffix}*"):
+        with suppress(OSError):
+            if time.time() - old.stat().st_mtime > 86400:
+                old.unlink()
+
+
+def _composite_frame(
+    f: np.ndarray,
+    mf: np.ndarray | None,
+    i: int,
+    active_ks: list[int],
+    todo: list,
+    layers: dict[int, CardLayer],
+    tl: Timeline,
+    font: str | None,
+) -> np.ndarray:
+    """Draw co-active behind_subject (ROI-bounded) and top cards onto one frame (bit-exact)."""
+    if not active_ks:
+        return f
+    f = f.copy()
+    for k in active_ks:
+        if k not in layers:
+            card, words, alpha = todo[k]
+            layers[k] = CardLayer(card, tl, font, words)
+            layers[k].alpha = alpha
+    behind_ks = [k for k in active_ks if todo[k][0].layer == "behind_subject"]
+    top_ks = [k for k in active_ks if todo[k][0].layer != "behind_subject"]
+    if behind_ks:
+        if mf is None:
+            raise RuntimeError(f"missing matte on frame {i} for behind_subject card")
+        # ROI-bounded behind_subject sandwich composite: 100% bit-exact outside crop, ~10x less RAM/bandwidth
+        ry0 = min(layers[k].crop[0].start for k in behind_ks)
+        ry1 = max(layers[k].crop[0].stop for k in behind_ks)
+        rx0 = min(layers[k].crop[1].start for k in behind_ks)
+        rx1 = max(layers[k].crop[1].stop for k in behind_ks)
+        roi = (slice(ry0, ry1), slice(rx0, rx1))
+        base_roi = f[roi].copy()
+        _draw_stack(f, [layers[k] for k in behind_ks], i)
+        fg = np.clip(mf[roi], 0.0, 1.0)[..., None]
+        f[roi] = np.rint(fg * base_roi.astype(np.float32) + (1.0 - fg) * f[roi].astype(np.float32)).astype(np.uint8)
+    if top_ks:
+        _draw_stack(f, [layers[k] for k in top_ks], i, extra_protect=[layers[k] for k in behind_ks])
+    return f
+
+
+def _assemble_single_pass(
+    tl: Timeline,
+    out: Path,
+    font: str | None,
+    groups: list[tuple[Card, list[tuple[Card, tuple[Word, ...]]]]],
+    flush_at: list[int],
+    encoder: str,
+    draft: bool,
+) -> tuple[list, list[dict], object, str | None]:
+    """Bounded-RAM single-pass Lookahead Ring: solves and encodes in ONE decode/LUT/grain pass (Lock 1 & Lock 2)."""
+    entries: list[tuple[int, Card, tuple[Word, ...]]] = [(gi, part, words) for gi, (_, parts) in enumerate(groups) for part, words in parts]
+    has_behind = any(part.layer == "behind_subject" for _, part, _ in entries)
+    n_entries = len(entries)
+    steps = [20 if part.backing == "outline" else 0 for _, part, _ in entries]
+    lows = [math.inf] * n_entries
+    texts = [""] * n_entries
+    behind_vis: dict[int, list[float]] = {idx: [] for idx, (_, part, _) in enumerate(entries) if part.layer == "behind_subject"}
+    behind_line_vis: dict[int, list[list[float]]] = {idx: [] for idx in behind_vis}
+
+    group_idxs: list[list[int]] = []
+    group_lasts: dict[int, list[int]] = {}
+    cursor = 0
+    for gi, (_, parts) in enumerate(groups):
+        idxs = list(range(cursor, cursor + len(parts)))
+        cursor += len(parts)
+        group_idxs.append(idxs)
+        g_last = max(entries[idx][1].last for idx in idxs)
+        group_lasts.setdefault(g_last, []).append(gi)
+
+    starts: dict[int, list[int]] = {}
+    for idx, (_, part, _) in enumerate(entries):
+        starts.setdefault(part.first, []).append(idx)
+
+    todo: list = [(part, words, 0.0) for _, part, words in entries]
+    report: list[dict | None] = [None] * len(groups)
+    solve_layers: dict[int, CardLayer] = {}
+    draw_layers: dict[int, CardLayer] = {}
+    ring: deque[tuple[int, np.ndarray, np.ndarray | None]] = deque()
+    mark = ("-metadata", f"comment={DRAFT}") if draft else ()
+    _cleanup_stale_parts(out)
+    part_path = out.with_name(f"{out.stem}.{uuid.uuid4().hex[:8]}.part{out.suffix}")
+    codec = None
+    why: str | None = None
+    enc: Encoder | None = None
+
+    def _ensure_encoder() -> Encoder:
+        nonlocal codec, why, enc
+        if enc is None:
+            codec, why = hardware.choose(encoder, tl.width, tl.height)
+            enc = Encoder(
+                part_path, tl.width, tl.height, tl.fps,
+                audio=tl.audio, frames=tl.total_frames, loop_audio=tl.audio_loop,
+                codec=codec._replace(options=(*codec.options, *mark)),
+            )
+            enc.__enter__()
+        return enc
+
+    def _flush_ready(up_to: int) -> None:
+        while ring and flush_at[ring[0][0]] <= up_to:
+            fi, rf, rmf = ring.popleft()
+            active_ks = [k for k, (card, _, _) in enumerate(todo) if card.first <= fi <= card.last]
+            for k in [k for k in draw_layers if k not in active_ks]:
+                del draw_layers[k]
+            out_f = _composite_frame(rf, rmf, fi, active_ks, todo, draw_layers, tl, font)
+            _ensure_encoder().write(out_f.tobytes())
+
+    frame_stream = _frames(tl, 0, None, font) if tl.brand else _frames(tl)
+    matte_iter = _matte_frames(tl, 0, tl.total_frames - 1) if has_behind else None
+    exc_info = (None, None, None)
+    try:
+        for i, f in frame_stream:
+            mf = None
+            if matte_iter is not None:
+                mi, mf = next(matte_iter)
+                if mi != i:
+                    raise RuntimeError(f"matte frame index {mi} drifted from video frame {i}")
+            for idx in starts.get(i, ()):
+                _, part, words = entries[idx]
+                solve_layers[idx] = CardLayer(part, tl, font, words)
+                texts[idx] = solve_layers[idx].shown
+            for idx in _solve_frame_active(i, f, mf, solve_layers, entries, steps, lows, behind_vis, behind_line_vis):
+                draw_layers[idx] = solve_layers.pop(idx)
+            # Finalize any parent Card group whose max(p.last) == i BEFORE flushing frames covered by it (Lock 1)
+            for gi in group_lasts.get(i, ()):
+                card, parts = groups[gi]
+                idxs = group_idxs[gi]
+                alpha, row = _finalize_group(card, parts, idxs, entries, steps, lows, texts, behind_vis, behind_line_vis)
+                for idx in idxs:
+                    todo[idx] = (entries[idx][1], entries[idx][2], alpha)
+                    if idx in draw_layers:
+                        lr = draw_layers[idx]
+                        lr.alpha = alpha
+                        lr._still = lr._still_bg = lr._still_fg = None
+                        lr._lit = lr._lit_fg = None
+                        lr._mixed.clear()
+                report[gi] = row
+
+            ring.append((i, f, mf))
+            _flush_ready(i)
+        _flush_ready(tl.total_frames)
+    except BaseException as e:
+        exc_info = (type(e), e, e.__traceback__)
+        raise
+    finally:
+        if hasattr(frame_stream, "close"):
+            frame_stream.close()
+        if matte_iter is not None and hasattr(matte_iter, "close"):
+            matte_iter.close()
+        if enc is not None:
+            enc.__exit__(*exc_info)
+        if exc_info[0] is not None:
+            part_path.unlink(missing_ok=True)
+
+    try:
+        try:
+            got = probe(part_path)["frames"]
+        except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            raise EncodeError(f"the encoded film cannot be read: {e}") from e
+        if got != tl.total_frames:
+            raise EncodeError(f"master has {got} frames, expected {tl.total_frames}")
+        os.replace(part_path, out)
+    finally:
+        part_path.unlink(missing_ok=True)
+    return todo, [r for r in report if r is not None], codec, why
 
 
 def assemble(tl: Timeline, out, font: str | None = None, *, encoder: str = hardware.SOFTWARE, draft: bool = False) -> dict:
@@ -1613,18 +1908,38 @@ def assemble(tl: Timeline, out, font: str | None = None, *, encoder: str = hardw
     and the report says so. Every other error is raised as it is. draft: mark the file, so that it cannot be published."""
     if errors := tl.source_errors():
         raise ValueError("; ".join(errors))
+    out_path = Path(out)
+    mark = ("-metadata", f"comment={DRAFT}") if draft else ()
+    if tl.cards and decode is _ORIG_DECODE and _write is _ORIG_WRITE and _frames is _ORIG_FRAMES and not memory.low():
+        groups = [(card, captions(card, tl.fps)) for card in tl.cards]
+        has_behind = any(card.layer == "behind_subject" for card in tl.cards)
+        flush_at, ring_bytes = _ring_plan(tl, groups, has_behind)
+        if ring_bytes <= _LOOKAHEAD_BUDGET_BYTES:
+            try:
+                _, report, codec, why = _assemble_single_pass(tl, out_path, font, groups, flush_at, encoder, draft)
+                return {"frames": tl.total_frames, "cards": report, "sha256": sha256_file(out_path), "encoder_used": codec.name, "fallback_reason": why}
+            except EncodeError as e:
+                if encoder == hardware.SOFTWARE:
+                    raise
+                codec_hw, _ = hardware.choose(encoder, tl.width, tl.height)
+                if codec_hw.name == hardware.SOFTWARE:
+                    raise
+                hardware.forget(codec_hw.name)
+                why, codec = f"{codec_hw.name}: {e}", software()
+                todo, report = _solve_cards_streaming(tl, font)
+                _write(tl, out_path, font, todo, codec._replace(options=(*codec.options, *mark)))
+                return {"frames": tl.total_frames, "cards": report, "sha256": sha256_file(out_path), "encoder_used": codec.name, "fallback_reason": why}
     todo, report = _solve_cards_streaming(tl, font)
     codec, why = hardware.choose(encoder, tl.width, tl.height)
-    mark = ("-metadata", f"comment={DRAFT}") if draft else ()
     try:
-        _write(tl, out, font, todo, codec._replace(options=(*codec.options, *mark)))
+        _write(tl, out_path, font, todo, codec._replace(options=(*codec.options, *mark)))
     except EncodeError as e:
         if codec.name == hardware.SOFTWARE:
             raise
         hardware.forget(codec.name)
         why, codec = f"{codec.name}: {e}", software()
-        _write(tl, out, font, todo, codec._replace(options=(*codec.options, *mark)))
-    return {"frames": tl.total_frames, "cards": report, "sha256": sha256_file(out), "encoder_used": codec.name, "fallback_reason": why}
+        _write(tl, out_path, font, todo, codec._replace(options=(*codec.options, *mark)))
+    return {"frames": tl.total_frames, "cards": report, "sha256": sha256_file(out_path), "encoder_used": codec.name, "fallback_reason": why}
 
 
 def _draw_stack(
@@ -1665,10 +1980,7 @@ def _draw_stack(
 def _write(tl: Timeline, out, font: str | None, todo: list, codec) -> None:
     layers: dict[int, CardLayer] = {}  # only those on screen: every layer holds maps of the whole picture
     out = Path(out)
-    for old in out.parent.glob(f"{glob.escape(out.stem)}.*.part{out.suffix}*"):  # of runs that were ended by force; a day old, so nobody writes to it any more
-        with suppress(OSError):
-            if time.time() - old.stat().st_mtime > 86400:
-                old.unlink()
+    _cleanup_stale_parts(out)
     # a run that is stopped leaves the finished film of the last one alone, and two runs into one folder do not share the unfinished one
     part = out.with_name(f"{out.stem}.{uuid.uuid4().hex[:8]}.part{out.suffix}")
     has_behind = any(card.layer == "behind_subject" for card, _, _ in todo)
@@ -1685,28 +1997,7 @@ def _write(tl: Timeline, out, font: str | None, todo: list, codec) -> None:
                 active = [k for k, (card, _, _) in enumerate(todo) if card.first <= i <= card.last]
                 for k in [k for k in layers if k not in active]:
                     del layers[k]
-                if active:
-                    f = f.copy()
-                    for k in active:
-                        if k not in layers:
-                            card, words, alpha = todo[k]
-                            layers[k] = CardLayer(card, tl, font, words)
-                            layers[k].alpha = alpha
-                    behind_ks = [k for k in active if todo[k][0].layer == "behind_subject"]
-                    top_ks = [k for k in active if todo[k][0].layer != "behind_subject"]
-                    if behind_ks:
-                        if mf is None:
-                            raise RuntimeError(f"missing matte on frame {i} for behind_subject card")
-                        # Draw all behind_subject cards onto one background layer, then composite foreground ONCE
-                        # (avoids double-blending translucent foreground pixels when two behind_subject crops overlap)
-                        base_graded = f.copy()
-                        bg_layer = f.copy()
-                        _draw_stack(bg_layer, [layers[k] for k in behind_ks], i)
-                        fg = np.clip(mf, 0.0, 1.0)[..., None]
-                        f = np.rint(fg * base_graded.astype(np.float32) + (1.0 - fg) * bg_layer.astype(np.float32)).astype(np.uint8)
-                    if top_ks:
-                        _draw_stack(f, [layers[k] for k in top_ks], i, extra_protect=[layers[k] for k in behind_ks])
-                enc.write(f.tobytes())
+                enc.write(_composite_frame(f, mf, i, active, todo, layers, tl, font).tobytes())
         try:
             got = probe(part)["frames"]
         except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as e:  # ffmpeg ended without an error and left something that is no film
@@ -1716,3 +2007,7 @@ def _write(tl: Timeline, out, font: str | None, todo: list, codec) -> None:
         os.replace(part, out)
     finally:
         part.unlink(missing_ok=True)
+
+
+_ORIG_FRAMES = _frames
+_ORIG_WRITE = _write

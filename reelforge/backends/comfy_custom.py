@@ -147,20 +147,25 @@ def build(job: JobSpec, p: CustomParams) -> tuple[dict[str, dict], list[str]]:
 
 
 _BIOMETRIC_MODELS = frozenset({"wan_animate", "wan_s2v"})
+_BIOMETRIC_COMPACT = frozenset(m.replace("_", "") for m in _BIOMETRIC_MODELS)
 
 
 def _norm_model_key(name: str) -> str:
-    return name.strip().lower().replace("-", "_").replace(".", "_")
+    from .registry import normalize_model_key
+
+    return normalize_model_key(name)
 
 
 def _uses_biometric_workflow(r: WorkflowRights, graph: dict[str, dict] | None = None) -> bool:
-    if any(_norm_model_key(m) in _BIOMETRIC_MODELS for m in (r.framework_model, r.base_weight_model, r.model)):
-        return True
+    for m in (r.framework_model, r.base_weight_model, r.model):
+        mk = _norm_model_key(m)
+        if mk in _BIOMETRIC_MODELS or mk.replace("_", "") in _BIOMETRIC_COMPACT:
+            return True
     if graph:
         for node in graph.values():
-            ct = str(node.get("class_type", ""))
-            ct_norm = _norm_model_key(ct)
-            if ct == "WanAnimateS2VSampler" or "wan_animate" in ct_norm or "wan_s2v" in ct_norm or "wananimates2v" in ct.lower():
+            ct_norm = _norm_model_key(str(node.get("class_type", "")))
+            ct_compact = ct_norm.replace("_", "")
+            if any(b in ct_compact for b in _BIOMETRIC_COMPACT) or "wananimates2v" in ct_compact:
                 return True
     return False
 

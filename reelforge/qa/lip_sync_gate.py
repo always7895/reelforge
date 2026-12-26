@@ -143,6 +143,13 @@ def run_gate(
     if aud is not None and (not aud.is_file() or not is_media(aud)):
         raise ValueError(f"audio file missing or not valid media: {aud}")
 
+    if mouth_roi is not None:
+        if len(mouth_roi) != 4 or not all(isinstance(v, (int, float)) and np.isfinite(v) for v in mouth_roi):
+            raise ValueError(f"mouth_roi must be 4 finite floats (x0, y0, x1, y1), got {mouth_roi!r}")
+        rx0, ry0, rx1, ry1 = map(float, mouth_roi)
+        if not (0.0 <= rx0 < rx1 <= 1.0 and 0.0 <= ry0 < ry1 <= 1.0):
+            raise ValueError(f"mouth_roi coordinates must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1, got {mouth_roi!r}")
+
     info = probe(video)
     audio_channels = int(probe(aud)["channels"]) if aud is not None else int(info["channels"])
     if audio_channels <= 0:
@@ -192,8 +199,10 @@ def run_gate(
         idx = raw_idx - start_f
         if mouth_roi is not None:
             rx0, ry0, rx1, ry1 = mouth_roi
-            x0, y0 = max(0, int(round(rx0 * sw))), max(0, int(round(ry0 * sh)))
-            x1, y1 = min(sw, max(x0 + 2, int(round(rx1 * sw)))), min(sh, max(y0 + 2, int(round(ry1 * sh))))
+            x0 = max(0, min(sw - 2, int(round(rx0 * sw))))
+            y0 = max(0, min(sh - 2, int(round(ry0 * sh))))
+            x1 = min(sw, max(x0 + 2, int(round(rx1 * sw))))
+            y1 = min(sh, max(y0 + 2, int(round(ry1 * sh))))
             crop = cv2.resize(gray[y0:y1, x0:x1], (32, 16), interpolation=cv2.INTER_AREA)
             face_hits += 1
         else:

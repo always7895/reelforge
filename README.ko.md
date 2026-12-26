@@ -22,8 +22,8 @@ reelforge autopilot examples/templates/podcast_clip/brief.json --out out/podcast
 GitHub 태그 릴리스에서 `reelforge`를 바로 설치합니다(Python 3.11+ 및 `git` 필요):
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v5.0.0"
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v5.0.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.0.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.0.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```

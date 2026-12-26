@@ -318,15 +318,30 @@ class Studio:
             path = self.work.file(f"{name}/brief.json")
             old_text = path.read_bytes().decode("utf-8", "replace")
             brief_obj = self.work.load(Brief, f"{name}/brief.json")
+            # Preserve existing relative paths in brief.json instead of baking resolved host paths into disk JSON
+            raw_obj = json.loads(old_text)
             dumped = brief_obj.model_dump(mode="json")
+            if isinstance(raw_obj, dict):
+                # Synchronize canonical shot IDs while keeping raw relative path strings intact on untouched shots
+                for grp in ("hooks", "shots"):
+                    if isinstance(raw_obj.get(grp), list) and len(raw_obj[grp]) == len(dumped[grp]):
+                        for r_item, d_item in zip(raw_obj[grp], dumped[grp]):
+                            if isinstance(r_item, dict):
+                                r_item.setdefault("id", d_item["id"])
+                dumped = raw_obj
 
-            target = next((s for s in dumped["hooks"] if s["id"] == a.shot_id), None)
+            place = 0
+            target = next((s for s in dumped["hooks"] if s.get("id") == a.shot_id), None)
             if target is None:
-                target = next((s for s in dumped["shots"] if s["id"] == a.shot_id), None)
+                for idx_s, s in enumerate(dumped["shots"], 1):
+                    if s.get("id") == a.shot_id:
+                        target = s
+                        place = idx_s
+                        break
             if target is None:
                 raise Refused(HTTPStatus.NOT_FOUND, f"no such shot: {a.shot_id}")
 
-            untouched = [s["id"] for s in (*dumped["hooks"], *dumped["shots"]) if s["id"] != a.shot_id]
+            untouched = [s["id"] for s in (*dumped["hooks"], *dumped["shots"]) if s.get("id") != a.shot_id]
             job_map = dict(target.get("job") or {})
             if a.prompt_override is not None:
                 target["picture"] = a.prompt_override
@@ -334,12 +349,13 @@ class Studio:
                 job_map["seed"] = a.seed
             if a.asset_path is not None:
                 asset_file = self.work.media(a.asset_path)
-                target["source"] = str(asset_file)
+                target["source"] = self.work.rel(asset_file)
                 target["engine"] = "source"
                 target.pop("stock_query", None)
                 target.pop("fetch", None)
             if a.seed is None and a.prompt_override is None and a.asset_path is None:
-                cur_seed = int(job_map.get("seed", dumped.get("seed", 1)))
+                # Autopilot.job() uses brief.seed + place as initial seed; advance past it so reroll never collides
+                cur_seed = int(job_map.get("seed", int(dumped.get("seed", 1)) + place))
                 job_map["seed"] = (cur_seed + 1) % (2**32)
             if job_map:
                 target["job"] = job_map

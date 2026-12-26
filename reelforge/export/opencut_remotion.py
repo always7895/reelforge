@@ -95,6 +95,10 @@ def to_opencut(tl: Timeline, *, voice: Path | None = None, bed: Path | None = No
     for c in tl.cuts:
         if c.transition:
             lost.append(f"cut {c.id}: transition {c.transition.kind} ({c.transition.frames}f) exported as hard cut")
+        if getattr(c, "speed_ramp", None) is not None:
+            lost.append(f"cut {c.id}: speed_ramp {c.speed_ramp.curve} exported at 1x speed")
+        if c.matte is not None:
+            lost.append(f"cut {c.id}: foreground matte {c.matte.name} is flattened in OpenCut JSON")
         video_elements.append({
             "id": f"el_{c.id}",
             "type": "video",
@@ -105,9 +109,17 @@ def to_opencut(tl: Timeline, *, voice: Path | None = None, bed: Path | None = No
             "trimStart": round(c.trim / fps, 6),
             "camera": c.camera,
         })
+    if getattr(tl, "split_stream", None) is not None:
+        lost.append(f"timeline.split_stream ({tl.split_stream.position}, {tl.split_stream.ratio:.0%}) is not represented in OpenCut JSON")
+    if getattr(tl, "brand", None) is not None:
+        lost.append("timeline.brand (watermark/end card) is not represented in OpenCut JSON")
+    if getattr(tl, "chapters", ()):
+        lost.append(f"timeline.chapters ({len(tl.chapters)} markers) are not represented in OpenCut JSON")
 
     text_elements = []
     for i, card in enumerate(tl.cards, 1):
+        if card.layer == "behind_subject":
+            lost.append(f"card_{i}: behind_subject matte compositing is flattened to top text track in OpenCut JSON")
         text_elements.append({
             "id": f"card_{i}",
             "type": "text",
@@ -203,6 +215,14 @@ def to_remotion_props(tl: Timeline, *, voice: Path | None = None, bed: Path | No
         lost.append("behind_subject matte sandwich compositing is flattened to top overlay in default ReelForgeShort")
     if any(card.mode == "karaoke" for card in tl.cards):
         lost.append("karaoke word-level pop/highlight timings require separate words.json rendering in Remotion")
+    if any(getattr(c, "speed_ramp", None) is not None for c in tl.cuts):
+        lost.append("cut speed_ramp time-warping is exported at 1x speed in default ReelForgeShort")
+    if getattr(tl, "split_stream", None) is not None:
+        lost.append("timeline.split_stream secondary video track is not composited in default ReelForgeShort")
+    if getattr(tl, "brand", None) is not None:
+        lost.append("timeline.brand watermark/end card is not rendered in default ReelForgeShort")
+    if getattr(tl, "chapters", ()):
+        lost.append(f"timeline.chapters ({len(tl.chapters)} markers) are not represented in Remotion inputProps")
     return props, lost
 
 

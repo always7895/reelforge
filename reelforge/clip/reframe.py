@@ -83,7 +83,7 @@ def _detail(gray: np.ndarray, axis: int) -> float | None:
 
 
 def _mouth_activity(gray: np.ndarray, before: np.ndarray | None, box: Box) -> float:
-    """Lower-third mouth ROI motion minus upper-face rigid head motion (suppresses nods)."""
+    """MAR-enhanced lower-third mouth ROI motion & vertical aperture variance minus upper-face rigid head motion."""
     if before is None or gray.shape != before.shape:
         return 0.0
     x, y, bw, bh = box
@@ -93,9 +93,13 @@ def _mouth_activity(gray: np.ndarray, before: np.ndarray | None, box: Box) -> fl
     uy0, uy1 = max(0, y), min(h, y + int(bh * 0.48))
     if x1 <= x0 + 2 or my1 <= my0 + 2 or uy1 <= uy0 + 2:
         return 0.0
-    m_diff = float(cv2.absdiff(gray[my0:my1, x0:x1], before[my0:my1, x0:x1]).mean())
+    m_cur = gray[my0:my1, x0:x1]
+    m_prev = before[my0:my1, x0:x1]
+    m_diff = float(cv2.absdiff(m_cur, m_prev).mean())
+    # Vertical intensity profile delta approximates mouth opening (MAR) variation independent of horizontal sway
+    mar_delta = float(np.abs(m_cur.mean(axis=1) - m_prev.mean(axis=1)).std())
     u_diff = float(cv2.absdiff(gray[uy0:uy1, x0:x1], before[uy0:uy1, x0:x1]).mean())
-    return max(0.0, m_diff - 0.85 * u_diff)
+    return max(0.0, (m_diff + 0.35 * mar_delta) - 0.85 * u_diff)
 
 
 def _pair_is_split_worthy(boxes: list[Box], w: int, crop_w: float) -> tuple[Box, Box] | None:
@@ -219,7 +223,10 @@ def _split_frame(frame: np.ndarray, left_x: float, right_x: float, width: int, h
     interp = cv2.INTER_AREA if tile_w > width else cv2.INTER_LANCZOS4
     top = cv2.resize(cv2.getRectSubPix(frame, (tile_w, tile_h), (lx - 0.5, h / 2 - 0.5)), (width, half_h), interpolation=interp)
     bot = cv2.resize(cv2.getRectSubPix(frame, (tile_w, tile_h), (rx - 0.5, h / 2 - 0.5)), (width, height - half_h), interpolation=interp)
-    return np.vstack([top, bot])
+    out = np.vstack([top, bot])
+    div = max(2, round(height * 0.002))
+    out[max(0, half_h - div // 2) : min(height, half_h + (div + 1) // 2), :] = 24
+    return out
 
 
 def reframe(

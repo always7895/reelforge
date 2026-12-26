@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +45,7 @@ MODEL_LICENSES: dict[str, ModelLicense] = {
     # L1: Commercial-Safe (both code and official weights Apache-2.0 / MIT / BSD-3)
     "wan_2_1": ModelLicense("wan_2_1", "L1", "allowed", "Apache-2.0", "Wan 2.1 official weights"),
     "wan_2_2": ModelLicense("wan_2_2", "L1", "allowed", "Apache-2.0", "Wan 2.2 official weights"),
+    "wan22_ti2v_5b": ModelLicense("wan22_ti2v_5b", "L1", "allowed", "Apache-2.0", "Wan 2.2 TI2V-5B official weights (fits 16GB Colab T4)"),
     "flux_schnell": ModelLicense("flux_schnell", "L1", "allowed", "Apache-2.0", "FLUX.1-schnell weights"),
     "sam2": ModelLicense("sam2", "L1", "allowed", "Apache-2.0", "Segment Anything 2 official weights"),
     "birefnet": ModelLicense("birefnet", "L1", "allowed", "MIT", "BiRefNet segmentation weights"),
@@ -99,11 +101,22 @@ MODEL_LICENSES: dict[str, ModelLicense] = {
 }
 
 
+_MODEL_SEP_RX = re.compile(r"[\s.\-]+")
+_MODEL_LICENSE_COMPACT: dict[str, ModelLicense] = {k.replace("_", ""): v for k, v in MODEL_LICENSES.items()}
+
+
+def normalize_model_key(name: str) -> str:
+    """Normalize model names across whitespace, hyphens, dots, and case."""
+    return _MODEL_SEP_RX.sub("_", name.strip().lower()).strip("_")
+
+
 def model_license(name: str) -> ModelLicense:
     """Lookup weight-level commercial license classification; unknown models default to L2 unknown."""
-    key = name.strip().lower().replace("-", "_").replace(".", "_")
+    key = normalize_model_key(name)
     if key in MODEL_LICENSES:
         return MODEL_LICENSES[key]
+    if (compact := key.replace("_", "")) in _MODEL_LICENSE_COMPACT:
+        return _MODEL_LICENSE_COMPACT[compact]
     return ModelLicense(key or "unknown", "L2", "unknown", "", "Model license not in built-in registry; verify model card")
 
 
@@ -116,7 +129,17 @@ def liveportrait_license(detector: str = "yunet") -> ModelLicense:
 
 
 _WAN = Model(16, 4, "Apache-2.0", "https://huggingface.co/Wan-AI", "allowed")
-_COMFY = {"wan": _WAN, "ltx": Model(32, 8), "cogvideox": Model(16, 4)}
+_WAN_5B = Model(16, 4, "Apache-2.0", "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B", "allowed")
+_DIFFUSERS = {"wan": _WAN, "ltx": Model(32, 8), "cogvideox": Model(16, 4), "hunyuan": Model(16, 4)}
+_COMFY = {
+    "wan": _WAN,
+    "wan22_ti2v_5b": _WAN_5B,
+    "ltx": Model(32, 8),
+    "ltx_2": Model(32, 8, "LTX-2-Community", "https://huggingface.co/Lightricks", "unknown"),
+    "vace": Model(16, 4, "Apache-2.0", "https://huggingface.co/ali-vilab/VACE", "allowed"),
+    "framepack": Model(16, 4, "Apache-2.0", "https://huggingface.co/lllyasviel/FramePackI2V_HY", "unknown"),
+    "cogvideox": Model(16, 4),
+}
 
 
 @dataclass(frozen=True)
@@ -135,7 +158,7 @@ class Backend:
 
 BACKENDS: dict[str, Backend] = {
     "flow": Backend("flow", "FlowBackend", "cloud", "your own FlowTransport, from Python", estimate_s=180, fps=(24,)),
-    "colab": Backend("colab", "ColabBackend", "cloud", "a Google account", estimate_s=1200, models={"wan": _WAN}, commercial_use="allowed"),
+    "colab": Backend("colab", "ColabBackend", "cloud", "a Google account", estimate_s=1200, models={"wan": _WAN, "wan22_ti2v_5b": _WAN_5B}, commercial_use="allowed"),
     # not in the list for engine "auto": it costs dollars, so a brief has to name it
     "fal_video": Backend("fal_video", "FalVideoBackend", "cloud", "FAL_KEY, and --max-usd", estimate_s=240),
     "swarmui": Backend("swarmui", "SwarmUIBackend", "cloud or local", "REELFORGE_SWARMUI_URL", estimate_s=300),
@@ -145,7 +168,7 @@ BACKENDS: dict[str, Backend] = {
     # Your own workflow says what it renders, so there is no model family here. It may run on this machine, so it shares the lane of the local GPU.
     "custom": Backend("comfy_custom", "ComfyCustomBackend", "cloud or local", "REELFORGE_COMFY_URL or a running ComfyUI, and an exported workflow", "local_gpu", 600),
     "diffusers_local": Backend("diffusers_local", "DiffusersLocalBackend", "local", "torch and diffusers", "local_gpu", 900,
-                               models={**_COMFY, "hunyuan": Model(16, 4)}),
+                               models=_DIFFUSERS),
     "blender_local": Backend("blender_local", "BlenderLocalBackend", "local", "Blender", "local", 1800, commercial_use="allowed"),
     "threejs": Backend("threejs_fx", "ThreeJsBackend", "local CPU", "playwright and ffmpeg", free=True, commercial_use="allowed"),
     "manim": Backend("manim_fx", "ManimBackend", "local CPU", "manim", "local", 45, free=True, commercial_use="allowed"),

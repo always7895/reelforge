@@ -70,17 +70,6 @@ def _load_mono_f32(path: Path) -> np.ndarray:
     return _load_stereo_f32(path).mean(axis=1)
 
 
-def _write_stereo_wav(path: Path, stereo: np.ndarray) -> Path:
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(out), "wb") as f:
-        f.setnchannels(2)
-        f.setsampwidth(2)
-        f.setframerate(RATE)
-        f.writeframes((np.clip(stereo, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
-    return out
-
-
 def _score_chunk(
     mood: ScoreMood,
     start: int,
@@ -613,8 +602,13 @@ def master(source, out, lufs: float = -14.0, max_peak: float = -1.0) -> dict:
         copy = Path(t) / "check.m4a"
         for _ in range(8):
             chain = f"volume={gain:.3f}dB,aresample={4 * RATE},alimiter=limit={10 ** (limit / 20):.5f}:attack=2:release=60:level=disabled,aresample={RATE}"
-            run([tool("ffmpeg"), "-v", "error", "-y", "-i", str(source), "-af", chain, "-c:a", "pcm_s24le", "-ac", "2", str(out)], out=out)
-            run([tool("ffmpeg"), "-v", "error", "-y", "-i", str(out), "-vn", "-c:a", "aac", "-b:a", "192k", str(copy)])
+            graph = f"[0:a:0]{chain},asplit=2[wav][aac]"
+            run([
+                tool("ffmpeg"), "-v", "error", "-y", "-nostdin", "-i", str(source),
+                "-filter_complex", graph,
+                "-map", "[wav]", "-c:a", "pcm_s24le", "-ac", "2", str(out),
+                "-map", "[aac]", "-vn", "-c:a", "aac", "-b:a", "192k", "-ac", "2", str(copy),
+            ], out=out)
             got = _loudness_audio_only(copy)
             if got["lufs"] < -60:
                 raise ValueError("the mix is silent")

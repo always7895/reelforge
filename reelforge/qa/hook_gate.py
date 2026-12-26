@@ -46,17 +46,21 @@ def density(text: str, seconds: float) -> dict[str, float]:
     return {"cjk_per_s": round(len(SINGLE.findall(text)) / seconds, 2), "latin_per_s": round(len(latin) / seconds, 2)}
 
 
-def run_gate(video, timeline: Timeline | None = None, words: Path | None = None, policy: HookPolicy | None = None) -> dict:
-    p, info, t = policy or HookPolicy(), probe(video), Thresholds()
+def run_gate(video, timeline: Timeline | None = None, words: Path | None = None, policy: HookPolicy | None = None, *, _bus: dict | None = None) -> dict:
+    p, info, t = policy or HookPolicy(), (_bus["info"] if _bus and "info" in _bus else probe(video)), Thresholds()
     num, den = map(int, info["fps"].split("/"))
     fps = num / den
-    size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
-    gray = list(decode(video, *size, gray=True, count=min(info["frames"], round(p.black_s * fps))))
-    crop_y = active_crop_bounds(size[0], size[1], timeline)
-    if crop_y is not None:
-        cy0, cy1 = crop_y
-        gray = [f[cy0:cy1] for f in gray]
-    r, fails, warnings, unmeasured = {"black": black_frames(gray, t.black_mean, t.black_p99)}, [], [], []
+    if _bus is not None and "hook_black" in _bus and _bus.get("hook_black_s") == p.black_s:
+        hook_blacks = list(_bus["hook_black"])
+    else:
+        size = SMALL if info["width"] <= info["height"] else SMALL[::-1]
+        gray = list(decode(video, *size, gray=True, count=min(info["frames"], round(p.black_s * fps))))
+        crop_y = active_crop_bounds(size[0], size[1], timeline)
+        if crop_y is not None:
+            cy0, cy1 = crop_y
+            gray = [f[cy0:cy1] for f in gray]
+        hook_blacks = black_frames(gray, t.black_mean, t.black_p99)
+    r, fails, warnings, unmeasured = {"black": hook_blacks}, [], [], []
     if r["black"]:
         fails.append(f"HOOK_BLACK: black frames {r['black'][:10]} in the first {p.black_s:g} s")
 

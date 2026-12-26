@@ -1,23 +1,25 @@
-"""Novel2Video multi-episode series compiler (v5.0).
+"""Novel2Video multi-episode series compiler (v5.0/v6.0).
 
 Parses a long-form Markdown/novel manuscript into:
   - A verified `SeriesBible` (`series_bible.json`) with locked cross-episode `Character` assets
-    (consistent look, voice, optional reference_image SHA-256) and unified lighting/scene anchor.
-  - Per-episode validated `Brief` files (`ep_01/brief.json .. ep_N/brief.json`), each with
-    cliffhanger endings, A/B hooks, and `HOLD` safety (zero auto-publishing, zero local GPU).
+    (case-insensitive deduplication, consistent voice/look, optional reference_image SHA-256).
+  - Per-episode validated `Brief` files (`ep_01/brief.json .. ep_N/brief.json`) with prologue
+    retention, automatic >12s sentence splitting (prevents AUDIO_LENGTH overflow), OTS camera
+    alternation, per-beat voice_instruction, cliffhanger endings, A/B hooks, and HOLD safety.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
+from reelforge.audio.words import speech_seconds
 from reelforge.media import atomic_write_json
 from reelforge.pipeline.autopilot import Brief
-from reelforge.planner.script2video import _NON_SPEAKER_PREFIXES, script_to_brief
+from reelforge.planner._common import is_cjk, slugify
+from reelforge.planner.script2video import _INLINE_SPEAKER_RX, _NON_SPEAKER_PREFIXES, script_to_brief
 from reelforge.schema.drama_bible import Character, EpisodeSpec, SeriesBible, ShotSpec
 
 _CHAPTER_RX = re.compile(
@@ -27,28 +29,23 @@ _CHAPTER_RX = re.compile(
     r"|(?:(?:Chapter|Episode|Part)[ \t]*\d+|第[ \t]*[0-9一二三四五六七八九十百]+[ \t]*[章回集節])(?:[ \t]*[:：.-][ \t]*|[ \t]+)?([^\n]*)"
     r")$"
 )
-_SPEAKER_RX = re.compile(r"^\s*([A-Z][A-Za-z0-9_]{1,18}|[\u4e00-\u9fff]{2,4})\s*[:：]\s*(.+)$")
-_CJK_RX = re.compile(r"[\u4e00-\u9fff]")
+_SENTENCE_SPLIT_RX = re.compile(r"(?<=[。！？!?\.])\s+")
 _CLIFFHANGER_EN = "Next episode reveals what happened behind the closed door."
 _CLIFFHANGER_ZH = "下一集揭曉門後真正的關鍵轉折。"
-
-
-def _slug(text: str, prefix: str = "char") -> str:
-    raw = "".join(c.lower() if (c.isascii() and c.isalnum()) else "-" for c in text).strip("-")
-    raw = re.sub(r"-{2,}", "-", raw)[:24].strip("-")
-    if not raw or not raw[0].isalnum():
-        raw = f"{prefix}-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:6]}"
-    return raw
+_MAX_BEAT_SPEECH_S = 11.5  # keep every shot well under 12s / 58s BriefShot ceiling
 
 
 def _split_chapters(manuscript: str, max_episodes: int = 6) -> list[tuple[str, str]]:
-    """Split manuscript into (episode_title, episode_body) tuples deterministically."""
+    """Split manuscript into (episode_title, episode_body) tuples deterministically, preserving any prologue."""
     text = manuscript.strip()
     if not text:
         raise ValueError("novel manuscript cannot be empty")
     matches = list(_CHAPTER_RX.finditer(text))
     chapters: list[tuple[str, str]] = []
     if matches:
+        prologue = text[: matches[0].start()].strip()
+        if prologue:
+            chapters.append(("序章" if is_cjk(prologue) else "Prologue", prologue))
         for i, m in enumerate(matches):
             raw_title = next((g.strip() for g in m.groups() if g and g.strip()), "")
             title = raw_title or m.group(0).lstrip("#").strip() or f"Episode {i + 1}"
@@ -66,16 +63,61 @@ def _split_chapters(manuscript: str, max_episodes: int = 6) -> list[tuple[str, s
     return chapters[: max(1, max_episodes)]
 
 
+def _split_long_lines(body: str) -> str:
+    """Split long dialogue/narration paragraphs exceeding ~11.5s speech into separate beats so AUDIO_LENGTH never overflows."""
+    out_lines: list[str] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            out_lines.append("")
+            continue
+        spk_prefix = ""
+        text_part = line
+        if m := _INLINE_SPEAKER_RX.match(line):
+            cand = m.group(1).strip()
+            if cand.lower() not in _NON_SPEAKER_PREFIXES and cand not in _NON_SPEAKER_PREFIXES:
+                spk_prefix = f"{cand}: "
+                text_part = m.group(2).strip()
+        if speech_seconds(text_part) <= _MAX_BEAT_SPEECH_S:
+            out_lines.append(line)
+            continue
+        # Split on sentence boundaries, then word/char chunk if a single sentence is huge
+        parts = [p.strip() for p in _SENTENCE_SPLIT_RX.split(text_part) if p.strip()]
+        if len(parts) <= 1:
+            words = text_part.split()
+            if len(words) > 12:
+                parts = [" ".join(words[i : i + 18]) for i in range(0, len(words), 18)]
+            else:
+                parts = [text_part[i : i + 36] for i in range(0, len(text_part), 36)]
+        buf = ""
+        for p in parts:
+            cand_buf = f"{buf} {p}".strip() if buf else p
+            if buf and speech_seconds(cand_buf) > _MAX_BEAT_SPEECH_S:
+                out_lines.append(f"{spk_prefix}{buf}")
+                buf = p
+            else:
+                buf = cand_buf
+        if buf:
+            out_lines.append(f"{spk_prefix}{buf}")
+    return "\n".join(out_lines)
+
+
 def _extract_characters(chapters: list[tuple[str, str]], *, cjk: bool) -> tuple[Character, ...]:
-    """Extract recurring speakers across chapters into locked Character bible entries."""
+    """Extract recurring speakers across chapters with case-insensitive deduplication into locked Character entries."""
     counts: dict[str, int] = {}
+    canonical_name: dict[str, str] = {}
     for _, body in chapters:
         for line in body.splitlines():
-            if m := _SPEAKER_RX.match(line):
+            if m := _INLINE_SPEAKER_RX.match(line):
                 name = m.group(1).strip()
-                if name.lower() in _NON_SPEAKER_PREFIXES or name in _NON_SPEAKER_PREFIXES:
+                norm = name.lower()
+                if not norm or norm in _NON_SPEAKER_PREFIXES or name in _NON_SPEAKER_PREFIXES:
                     continue
-                counts[name] = counts.get(name, 0) + 1
+                counts[norm] = counts.get(norm, 0) + 1
+                # Prefer Title-case / mixed-case display spelling over ALL-CAPS when both appear
+                prev = canonical_name.get(norm)
+                if prev is None or (prev.isupper() and not name.isupper()):
+                    canonical_name[norm] = name
     voices = ("zh_narrator_warm", "zh_lead_crisp", "zh_support_deep") if cjk else ("af_heart", "am_adam", "bf_emma")
     looks = (
         ("warm matte jacket, consistent natural studio key light, expressive eyes",
@@ -84,20 +126,15 @@ def _extract_characters(chapters: list[tuple[str, str]], *, cjk: bool) -> tuple[
         if not cjk
         else ("暖色霧面外套、穩定自然主光、眼神專注", "深色俐落大衣、清晰輪廓邊光、沉穩神態", "簡約淺色襯衫、柔和窗光、自然神情")
     )
-    ordered = [name for name, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))][:4]
+    ordered = [canonical_name[k] for k, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))][:4]
     out: list[Character] = []
     seen_ids: set[str] = set()
     for idx, name in enumerate(ordered):
-        cid = _slug(name, prefix=f"c{idx + 1}")
+        cid = slugify(name, prefix=f"c{idx + 1}")
         if cid in seen_ids:
             cid = f"{cid}-{idx + 1}"
         seen_ids.add(cid)
-        out.append(Character(
-            id=cid,
-            name=name,
-            look=looks[idx % len(looks)],
-            voice=voices[idx % len(voices)],
-        ))
+        out.append(Character(id=cid, name=name, look=looks[idx % len(looks)], voice=voices[idx % len(voices)]))
     return tuple(out)
 
 
@@ -116,7 +153,7 @@ def compile_novel_to_series(
     """Compile a long-form manuscript into a verified SeriesBible + ep_01..ep_N/brief.json (all HOLD)."""
     raw = Path(manuscript).read_text(encoding="utf-8") if isinstance(manuscript, Path) else str(manuscript)
     chapters = _split_chapters(raw, max_episodes=max_episodes)
-    cjk = bool(_CJK_RX.search(raw))
+    cjk = is_cjk(raw)
     series_title = title.strip() or (chapters[0][0] if chapters else "Untitled Series")
     characters = _extract_characters(chapters, cjk=cjk)
     char_ids = tuple(c.id for c in characters)
@@ -133,7 +170,8 @@ def compile_novel_to_series(
 
     for idx, (ep_title, ep_body) in enumerate(chapters, 1):
         cliff = _CLIFFHANGER_ZH if cjk else _CLIFFHANGER_EN
-        ep_script = ep_body if idx == len(chapters) else f"{ep_body}\n\nNarrator: {cliff}"
+        norm_body = _split_long_lines(ep_body)
+        ep_script = norm_body if idx == len(chapters) else f"{norm_body}\n\nNarrator: {cliff}"
         brief: Brief = script_to_brief(
             ep_script,
             title=f"{series_title} EP{idx:02d}: {ep_title}",
@@ -144,14 +182,15 @@ def compile_novel_to_series(
             voice_provider=voice_provider,
             allow_path_str=False,
         )
-        # Map Segment.speaker raw character names -> canonical Character.id so resolve_segment_voice() binds cross-episode voices
         name_to_id = {c.name.lower(): c.id for c in characters}
         ep_vo = brief.voiceover
         shot_speakers: dict[str, list[str]] = {}
+        shot_has_unmapped_speaker: set[str] = set()
         if ep_vo is not None:
             new_segs = []
             for seg in ep_vo.segments:
-                cid_match = name_to_id.get(seg.speaker.strip().lower(), "")
+                raw_spk = seg.speaker.strip()
+                cid_match = name_to_id.get(raw_spk.lower(), "")
                 if cid_match:
                     if seg.shot_id:
                         shot_speakers.setdefault(seg.shot_id, [])
@@ -159,6 +198,8 @@ def compile_novel_to_series(
                             shot_speakers[seg.shot_id].append(cid_match)
                     new_segs.append(seg.model_copy(update={"speaker": cid_match}))
                 else:
+                    if raw_spk and seg.shot_id:
+                        shot_has_unmapped_speaker.add(seg.shot_id)
                     new_segs.append(seg)
             new_caps = ep_vo.captions
             if new_caps is not None and new_caps.speaker_colors:
@@ -166,10 +207,15 @@ def compile_novel_to_series(
                 new_caps = new_caps.model_copy(update={"speaker_colors": mapped_sc})
             ep_vo = ep_vo.model_copy(update={"segments": tuple(new_segs), "captions": new_caps})
 
-        # Attach locked series characters & shared scene anchor across every episode
-        def _chars_for(sid: str | None, spk_map: dict[str, list[str]] = shot_speakers) -> tuple[str, ...]:
+        def _chars_for(
+            sid: str | None,
+            spk_map: dict[str, list[str]] = shot_speakers,
+            unmapped: set[str] = shot_has_unmapped_speaker,
+        ) -> tuple[str, ...]:
             if sid and sid in spk_map:
                 return tuple(spk_map[sid])
+            if sid and sid in unmapped:
+                return ()  # Never put wrong character on screen when an explicit unmapped speaker (e.g. Narrator) is speaking
             return char_ids[:1] if char_ids else ()
 
         updated_hooks = tuple(h.model_copy(update={"characters": _chars_for(h.id)}) for h in brief.hooks)
@@ -192,38 +238,23 @@ def compile_novel_to_series(
         atomic_write_json(brief_path, ep_brief.model_dump(mode="json"))
         ep_files.append(str(brief_path))
 
-        # Mirror into SeriesBible EpisodeSpec
         at = 0
         ep_shots: list[ShotSpec] = []
         for s in (ep_brief.hooks[0], *ep_brief.shots):
             n = max(1, round(s.seconds * fps))
             ep_shots.append(ShotSpec(
                 id=s.id or f"shot-{len(ep_shots) + 1:02d}",
-                first=at,
-                last=at + n - 1,
+                first=at, last=at + n - 1,
                 backend="canvas2d" if s.engine == "auto" else s.engine,
-                scene="series_main",
-                picture=s.picture,
-                cause=s.cause,
-                characters=s.characters,
-                card=s.card,
+                scene="series_main", picture=s.picture, cause=s.cause, characters=s.characters, card=s.card,
             ))
             at += n
         episodes.append(EpisodeSpec(
-            id=ep_id,
-            title=f"{series_title} EP{idx:02d}: {ep_title}",
-            description=ep_brief.meta.description,
-            total_frames=at,
-            shots=tuple(ep_shots),
+            id=ep_id, title=f"{series_title} EP{idx:02d}: {ep_title}",
+            description=ep_brief.meta.description, total_frames=at, shots=tuple(ep_shots),
         ))
 
-    bible = SeriesBible(
-        title=series_title,
-        fps=fps,
-        characters=characters,
-        scenes={"series_main": scene_anchor},
-        episodes=tuple(episodes),
-    )
+    bible = SeriesBible(title=series_title, fps=fps, characters=characters, scenes={"series_main": scene_anchor}, episodes=tuple(episodes))
     bible_path = out_root / "series_bible.json"
     atomic_write_json(bible_path, bible.model_dump(mode="json"))
     return {

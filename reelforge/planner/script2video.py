@@ -16,48 +16,36 @@ from pathlib import Path
 from typing import Any, Literal
 
 from reelforge.audio.sfx_synth import KIND_MATERIAL
-from reelforge.audio.tts import PROVIDERS
 from reelforge.audio.words import speech_seconds
-from reelforge.backends.threejs_fx import rgb
-from reelforge.cinema import (
-    CameraAngle,
-    CameraGrammar,
-    CameraTrajectory,
-    ShotSize,
-    camera_to_canvas2d,
-)
-from reelforge.media import luminance
+from reelforge.cinema import CameraAngle, CameraGrammar, CameraTrajectory, ShotSize
 from reelforge.pipeline.autopilot import Brief, BriefShot
-from reelforge.planner.taste import (
-    VALID_SHOT_SIZES,
-    VALID_TRAJECTORIES,
-    TasteProfile,
-    strip_banned_phrases,
+from reelforge.planner._common import (
+    ASPECT_PLATFORMS as _ASPECT_PLATFORMS,
 )
-from reelforge.post.master_assembler import PRESETS as CAPTION_PRESETS
+from reelforge.planner._common import (
+    ASPECT_SIZES as _ASPECT_SIZES,
+)
+from reelforge.planner._common import (
+    AspectName,
+    apply_style_and_v6_brief,
+    apply_v6_shot_fx,
+    beat_voice_instruction,
+    build_captions_dict,
+    build_hook_foley_base,
+    canvas2d_params_for_beat,
+    slugify,
+)
+from reelforge.planner._common import (
+    is_cjk as _is_cjk,
+)
+from reelforge.planner._common import (
+    resolve_voice_provider as _resolve_voice_provider,
+)
+from reelforge.planner.taste import VALID_SHOT_SIZES, VALID_TRAJECTORIES, TasteProfile, strip_banned_phrases
 from reelforge.qa.enforced_rules import lint_prompt
-from reelforge.styles import StylePack, get_style, safe_area_for_aspect
+from reelforge.styles import StylePack, get_style
 
 PacingName = Literal["steady", "accelerating", "wave_pulse"]
-AspectName = Literal["9:16", "16:9", "1:1"]
-
-_ASPECT_SIZES: dict[AspectName, tuple[int, int]] = {
-    "9:16": (1080, 1920),
-    "16:9": (1920, 1080),
-    "1:1": (1080, 1080),
-}
-_ASPECT_PLATFORMS: dict[AspectName, tuple[str, ...]] = {
-    "9:16": ("all",),
-    "16:9": ("youtube_longform", "x_video", "bilibili"),
-    "1:1": ("x_video", "bilibili", "xiaohongshu_douyin"),
-}
-_VOICE_PROVIDER_ALIASES: dict[str, str] = {
-    "breezy": "breezyvoice",
-    "kokoro-fastapi": "kokoro_fastapi",
-    "f5": "f5_tts",
-}
-
-_CJK_RX = re.compile(r"[\u4e00-\u9fff]")
 _MD_SEP_RX = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
 _DIALOGUE_RX = re.compile(r"^\s*([^:\n：|]{1,32})\s*[:：]\s*(.+?)\s*$")
 _INLINE_SPEAKER_RX = re.compile(
@@ -136,10 +124,6 @@ _CAMERA_PROGRESSION: tuple[tuple[ShotSize, CameraAngle, CameraTrajectory, int], 
     ("WS", "high_angle", "orbit", 28),
     ("MCU", "eye_level", "dolly_out", 35),
 )
-_STICK_POSES = ("point_board", "talk", "think", "wave", "walk", "jump")
-_MG_VARIANTS = ("title_split", "default", "gauge", "checklist", "packshot")
-_ANIMATIC_MOVES = ("dolly_in", "pan_right", "tilt_up", "crane")
-_KB_MOTIONS = ("push_in", "pan_lr", "pull_out", "parallax_depth", "specular_sweep")
 _CARD_POSITIONS: tuple[Literal["top", "center", "bottom"], ...] = ("center", "top", "bottom", "center", "bottom")
 _STOP_SUBJECT_WORDS: frozenset[str] = frozenset({
     "the", "and", "with", "from", "into", "shot", "close", "wide", "frame", "light", "camera",
@@ -160,8 +144,6 @@ _DISTINCT_VISUAL_ZH: tuple[str, ...] = (
     "戶外實景尺度全景",
     "精密實驗儀表定格",
 )
-_DUAL_SPEAKER_LIGHT = ("#7DF9FF", "#FFD166", "#FF9F43", "#A8FF78")
-_DUAL_SPEAKER_DARK = ("#0F5C4D", "#A61C3C", "#2B4C7E", "#6B3E26")
 
 _CLICHE_STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -176,10 +158,6 @@ _CLICHE_STRIP_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.I,
     ),
 )
-
-
-def _is_cjk(text: str) -> bool:
-    return bool(_CJK_RX.search(text))
 
 
 def _read_script_input(script: str | Path, *, allow_path_str: bool = True) -> str:
@@ -529,7 +507,7 @@ def _subject_key(text: str) -> str:
 
 
 def _ensure_distinct_visual(visual: str, idx: int, cjk: bool, seen_keys: set[str]) -> str:
-    """Guarantee every shot visual has a concrete, non-monotonous subject token for visual_rhythm_gate."""
+    """Guarantee every shot visual has a concrete, non-monotonous subject token for visual_rhythm_gate (collision-free beyond 32+ scenes)."""
     cue_pool = _DISTINCT_VISUAL_ZH if cjk else _DISTINCT_VISUAL_EN
     cue = cue_pool[idx % len(cue_pool)]
     key = _subject_key(visual)
@@ -538,11 +516,18 @@ def _ensure_distinct_visual(visual: str, idx: int, cjk: bool, seen_keys: set[str
         enriched = f"{visual}{sep}{cue}" if visual else cue
         key = _subject_key(enriched)
         if key in seen_keys:
-            extra_en = ("alpha", "bravo", "cobalt", "delta", "ember", "flint", "granite", "helium")
-            extra_zh = ("甲組", "乙組", "丙組", "丁組", "戊組", "己組", "庚組", "辛組")
-            tag = extra_zh[idx % len(extra_zh)] if cjk else extra_en[idx % len(extra_en)]
-            enriched = f"{tag} {enriched}" if not cjk else f"{tag}{enriched}"
-            key = _subject_key(enriched)
+            extra_en = ("alpha", "bravo", "cobalt", "delta", "ember", "flint", "granite", "helium", "indigo", "jasper", "krypton", "lumen", "marble")
+            extra_zh = ("甲組", "乙組", "丙組", "丁組", "戊組", "己組", "庚組", "辛組", "壬組", "癸組", "子號", "丑號", "寅號")
+            pool = extra_zh if cjk else extra_en
+            for attempt in range(len(pool) * 2):
+                pos = (idx + attempt) % len(pool)
+                tier = (idx + attempt) // len(pool)
+                tag = pool[pos] if tier == 0 else f"{pool[pos]}{pool[(tier + pos) % len(pool)]}"
+                cand = f"{tag}{enriched}" if cjk else f"{tag} {enriched}"
+                ckey = _subject_key(cand)
+                if ckey not in seen_keys:
+                    enriched, key = cand, ckey
+                    break
         seen_keys.add(key)
         return enriched
     seen_keys.add(key)
@@ -661,55 +646,9 @@ def _make_cause(visual: str, cam: CameraGrammar, idx: int, cjk: bool) -> str:
 
 
 def _canvas2d_params(
-    pack: StylePack,
-    idx: int,
-    card_text: str,
-    cam: CameraGrammar,
-    *,
-    speakers: tuple[str, ...],
-    visual: str,
+    pack: StylePack, idx: int, card_text: str, cam: CameraGrammar, *, speakers: tuple[str, ...], visual: str,
 ) -> dict[str, Any]:
-    params = dict(pack.canvas2d_params)
-    mode = pack.canvas2d_mode
-    if mode == "stick_figure":
-        params["pose"] = _STICK_POSES[idx % len(_STICK_POSES)]
-    elif mode == "flat_infographic":
-        var = params.get("variant", "default")
-        if var == "storyboard_animatic":
-            params["camera_move"] = _ANIMATIC_MOVES[idx % len(_ANIMATIC_MOVES)]
-            params["title"] = card_text[:60]
-        elif var in ("vox_documentary", "noir_mystery", "podcast_split", "kinetic_editorial"):
-            params["title"] = card_text[:60]
-            params["highlight_text"] = visual[:100]
-            if var == "podcast_split" and speakers:
-                params["speakers"] = list(speakers[:2])
-        else:
-            params["variant"] = _MG_VARIANTS[idx % len(_MG_VARIANTS)]
-            params["title"] = card_text[:60]
-    elif mode == "ken_burns_25d" and idx > 0:
-        if params.get("motion") not in ("specular_sweep", "parallax_depth"):
-            params["motion"] = _KB_MOTIONS[idx % len(_KB_MOTIONS)]
-    elif mode == "manga_motion":
-        params["speech_text"] = card_text[:40]
-        params["speedlines"] = "radial" if idx % 2 == 0 else "diagonal"
-    return camera_to_canvas2d(cam, params)
-
-
-def _resolve_voice_provider(raw: str) -> str:
-    key = raw.strip().lower()
-    if not key:
-        return ""
-    resolved = _VOICE_PROVIDER_ALIASES.get(key, key)
-    allowed = ("auto", "prerecorded", *PROVIDERS)
-    if resolved not in allowed:
-        raise ValueError(f"unknown voice_provider {raw!r}; choose {', '.join(allowed)}")
-    return resolved
-
-
-def _polarity_compatible(base_color: str, candidate: str) -> bool:
-    l_base = float(luminance(rgb(base_color)))
-    l_cand = float(luminance(rgb(candidate)))
-    return (l_base <= 0.18) == (l_cand <= 0.18)
+    return canvas2d_params_for_beat(pack, idx, card_text, cam, visual_text=visual, speakers=speakers)
 
 
 def script_to_brief(
@@ -727,6 +666,11 @@ def script_to_brief(
     j_cut_s: float = 0.2,
     l_cut_s: float = 0.0,
     allow_path_str: bool = True,
+    split_source: Path | str | None = None,
+    brand_text: str = "",
+    enable_speed_ramp: bool = False,
+    behind_subject: bool = False,
+    max_words_per_cue: int | None = None,
 ) -> Brief:
     """Compile a Markdown/dialogue/JSON script into a validated ReelForge Brief."""
     if pacing not in ("steady", "accelerating", "wave_pulse"):
@@ -856,7 +800,10 @@ def script_to_brief(
         if idx > 0 and pack.transitions:
             tr_kind = "whip" if is_rehook else pack.transitions[(idx - 1) % len(pack.transitions)]
             shot["transition"] = {"kind": tr_kind, "frames": min(6, max(2, round(dur * fps) // 4))}
-        return shot
+        return apply_v6_shot_fx(
+            shot, idx=idx, is_rehook=is_rehook, pack=pack,
+            enable_speed_ramp=enable_speed_ramp, behind_subject=behind_subject, card_pos=pos,
+        )
 
     hook_card_a = scenes[0]["card"] or _short_card(scenes[0]["voiceover"] or scenes[0]["visual"], cjk)
     hook_card_a = _clean_copy(hook_card_a, taste, ("先看關鍵" if cjk else "Watch this first"))
@@ -872,25 +819,7 @@ def script_to_brief(
     hook_b = build_shot(0, scenes[0], durs[0], card_override=hook_card_b)
     body_shots = [build_shot(i, sc, d) for i, (sc, d) in enumerate(zip(scenes[1:], durs[1:]), 1)]
 
-    # Build Foley cues: opening hook_grab at at_s=0.0 + pre-cut riser_hit / cinematic_riser with align="end_at_cut"
-    foley: list[dict[str, Any]] = [
-        {
-            "kind": "hook_grab",
-            "material": KIND_MATERIAL["hook_grab"],
-            "at_s": 0.0,
-            "seconds": 0.25,
-            "shot_id": "hook-a",
-            "align": "start",
-        },
-        {
-            "kind": "hook_grab",
-            "material": KIND_MATERIAL["hook_grab"],
-            "at_s": 0.0,
-            "seconds": 0.25,
-            "shot_id": "hook-b",
-            "align": "start",
-        },
-    ]
+    foley: list[dict[str, Any]] = build_hook_foley_base()
     riser_kind = "cinematic_riser" if pack.default_sfx == "cinematic_riser" else "riser_hit"
     cut_sfx_kind = (
         pack.default_sfx
@@ -941,6 +870,7 @@ def script_to_brief(
                     "text": sc["voiceover"],
                     "shot_id": sid,
                     "provider": eff_voice_provider,
+                    "voice_instruction": beat_voice_instruction(idx, len(scenes), is_rehook=(rehook_idx == idx), cjk=cjk),
                 }
                 if voice_id:
                     seg["voice"] = voice_id
@@ -953,55 +883,18 @@ def script_to_brief(
                 segments.append(seg)
 
         if segments:
-            cap_preset_name = pack.caption_preset if pack.caption_preset in CAPTION_PRESETS else "bold_pop"
-            base_cap_color = CAPTION_PRESETS[cap_preset_name].get("color", "#FFFFFF")
-            cap_dict: dict[str, Any] = {"preset": cap_preset_name}
-            merged_kws: list[str] = []
-            for sc in scenes:
-                for kw in sc.get("keywords", ()):
-                    if kw and kw not in merged_kws:
-                        merged_kws.append(kw)
-            if taste is not None:
-                for kw in taste.keywords:
-                    if kw and kw not in merged_kws:
-                        merged_kws.append(kw)
-                if taste.keyword_color and _polarity_compatible(base_cap_color, taste.keyword_color):
-                    cap_dict["keyword_color"] = taste.keyword_color
-                if taste.speaker_colors:
-                    compat_sc = {
-                        k: v for k, v in taste.speaker_colors.items()
-                        if _polarity_compatible(base_cap_color, v)
-                    }
-                    if compat_sc:
-                        cap_dict["speaker_colors"] = compat_sc
-            if merged_kws:
-                cap_dict["keywords"] = merged_kws
-            if "speaker_colors" not in cap_dict and len(distinct_speakers) >= 2:
-                palette = _DUAL_SPEAKER_DARK if float(luminance(rgb(base_cap_color))) <= 0.18 else _DUAL_SPEAKER_LIGHT
-                cap_dict["speaker_colors"] = {
-                    spk: palette[i % len(palette)] for i, spk in enumerate(distinct_speakers)
-                }
+            merged_kws = [kw for sc in scenes for kw in sc.get("keywords", ()) if kw]
             voiceover_dict = {
                 "segments": segments,
-                "captions": cap_dict,
+                "captions": build_captions_dict(
+                    pack, taste=taste, extra_keywords=merged_kws,
+                    distinct_speakers=distinct_speakers, max_words_per_cue=max_words_per_cue,
+                ),
             }
 
-    resolved_title = _clean_copy(
-        title or hook_card_a or scenes[0]["visual"][:60],
-        taste,
-        "Scripted Film",
-    )[:90]
-    ascii_slug = "".join(c if (c.isascii() and c.isalnum()) else "-" for c in resolved_title.lower()).strip("-")[:24]
+    resolved_title = _clean_copy(title or hook_card_a or scenes[0]["visual"][:60], taste, "Scripted Film")[:90]
     h6 = hashlib.sha256(f"{resolved_title}:{pack.id}:{aspect_key}:{pacing}:{len(scenes)}".encode()).hexdigest()[:6]
-    brief_id = f"{ascii_slug or 'script'}-{h6}"
-
-    look_dict: dict[str, Any] = {}
-    if pack.lut is not None:
-        look_dict["lut"] = pack.lut
-    if pack.grain > 0.0:
-        look_dict["grain"] = pack.grain
-    if pack.letterbox != "none":
-        look_dict["letterbox"] = pack.letterbox
+    brief_id = f"{slugify(resolved_title, prefix='script', max_len=24)}-{h6}"
 
     brief_dict: dict[str, Any] = {
         "schema_version": 1,
@@ -1010,10 +903,7 @@ def script_to_brief(
         "height": height,
         "fps": fps,
         "seed": seed,
-        "suite": pack.suite,
-        "style": pack.id,
         "platforms": list(_ASPECT_PLATFORMS[aspect_key]),
-        "safe_area": safe_area_for_aspect(width, height).model_dump(),
         "meta": {
             "title": resolved_title,
             "description": f"{resolved_title} ({pack.id} script2video; pacing={pacing}; projections UNVERIFIED).",
@@ -1025,8 +915,10 @@ def script_to_brief(
         "foley": foley,
         "assets": [],
     }
-    if look_dict:
-        brief_dict["look"] = look_dict
+    apply_style_and_v6_brief(
+        brief_dict, pack, width=width, height=height, aspect=aspect_key,
+        split_source=split_source, brand_text=brand_text,
+    )
     if voiceover_dict is not None:
         brief_dict["voiceover"] = voiceover_dict
 

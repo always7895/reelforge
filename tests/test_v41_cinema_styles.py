@@ -104,8 +104,8 @@ def test_all_trajectories_compile_cleanly(trajectory):
 # ==================== 2. 12 StylePacks & Aliases ====================
 def test_twelve_style_packs_and_updated_aliases():
     packs = styles.list_styles()
-    assert len(packs) == 12
-    assert len(styles.STYLE_PACKS) == 12
+    assert len(packs) == 17
+    assert len(styles.STYLE_PACKS) == 17
     new_ids = {"vox_documentary", "noir_mystery", "podcast_split", "kinetic_editorial"}
     assert new_ids <= set(styles.STYLE_PACKS)
 
