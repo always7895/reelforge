@@ -266,7 +266,8 @@ def _scan_git_history(root: Path, terms: frozenset[str]) -> list[str]:
     if len(new_oids) >= 24 and workers > 1 and git is _ORIG_GIT:
         chunk = max(8, (len(new_oids) + workers - 1) // workers)
         tasks = [(str(root), new_oids[i : i + chunk], terms) for i in range(0, len(new_oids), chunk)]
-        with ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
+        import multiprocessing
+        with ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=multiprocessing.get_context("spawn")) as pool:
             for batch, b_found in pool.map(_scan_git_batch, tasks):
                 if b_found:
                     found.extend(b_found)
@@ -301,7 +302,8 @@ def scan_repo(root: Path, terms_file: Path | None = None) -> tuple[int, list[str
     workers = min(4, os.cpu_count() or 1)
     if total_bytes >= 8_000_000 and len(rels) >= 16 and workers > 1:
         shards = [rels[i::workers] for i in range(workers)]
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        import multiprocessing
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
             found = [x for res in pool.map(_scan_file_batch, [(str(root), s, terms) for s in shards]) for x in res]
     else:
         found = [x for p, rel in zip(checked, rels) for x in scan_blob(rel, p.read_bytes(), terms)]

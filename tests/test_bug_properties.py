@@ -863,8 +863,14 @@ def test_prop_34_studio_byte_range_and_command_shell_safety():
         else:
             got = byte_range(hdr, size)
             assert got is not None and 0 <= got[0] <= got[1] < size
+        import os
+        import shlex
+
         c_bad = command(["reelforge", "--title", "a & b | c; echo hi", "x$y"])
-        assert "terminal" in c_bad or "rename" in c_bad
+        if os.name == "nt":
+            assert "terminal" in c_bad or "rename" in c_bad
+        else:
+            assert shlex.split(c_bad) == ["reelforge", "--title", "a & b | c; echo hi", "x$y"]
         c_ok = command(["reelforge", "publish", "project_1"])
         assert "reelforge" in c_ok and "\n" not in c_ok
 

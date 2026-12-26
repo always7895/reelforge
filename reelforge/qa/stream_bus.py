@@ -746,19 +746,23 @@ def run_gates_single_pass(
             "hook_n": bp_hook_n,
         }
 
+    def _accepts_bus(fn) -> bool:
+        params = inspect.signature(fn).parameters
+        return "_bus" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     out: dict = {"bus": bus}
     if need_vqa:
-        if "_bus" in inspect.signature(vqa_gate.run_gate).parameters:
+        if _accepts_bus(vqa_gate.run_gate):
             out["vqa"] = vqa_gate.run_gate(video, vt, timeline=timeline, _bus=bus)
         else:
-            out["vqa"] = vqa_gate.run_gate(video, vt, timeline)
+            out["vqa"] = vqa_gate.run_gate(video, vt)
     if need_structure:
-        if "_bus" in inspect.signature(structure_gate.run_gate).parameters:
+        if _accepts_bus(structure_gate.run_gate):
             out["structure"] = structure_gate.run_gate(video, sp, timeline=timeline, font=font, _bus=bus)
         else:
-            out["structure"] = structure_gate.run_gate(video, sp, timeline)
+            out["structure"] = structure_gate.run_gate(video, sp)
     if need_hook:
-        if "_bus" in inspect.signature(hook_gate.run_gate).parameters:
+        if _accepts_bus(hook_gate.run_gate):
             out["hook"] = hook_gate.run_gate(video, timeline=timeline, words=words, policy=hp, _bus=bus)
         else:
             out["hook"] = hook_gate.run_gate(video, timeline, words)
