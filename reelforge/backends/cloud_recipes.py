@@ -151,7 +151,8 @@ def compile_colab_blender_script(
     height: int = 1920,
     fps: int = 24,
     frames: int = 96,
-    samples: int = 96,
+    samples: int = 128,
+    sharpen: float = 0.15,
 ) -> str:
     """Compile an AST-verified Blender 4.x Cycles GPU script tuned to the style benchmark."""
     cfg = {
@@ -160,7 +161,9 @@ def compile_colab_blender_script(
         "height": height,
         "fps": fps,
         "frames": frames,
-        "samples": samples,
+        "samples": max(128, int(samples)),
+        "filter_width": 1.0,
+        "sharpen": max(0.0, min(0.35, float(sharpen))),
         "dof_fstop": 1.4 if bench.style_id == "hd2d_pixel_diorama" else 2.2,
         "lens_mm": 75.0 if bench.style_id in ("luxury_editorial", "hyper_asmr_bev_food") else 55.0,
     }
@@ -190,14 +193,18 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument("--out", default=f"{{CONFIG['style_id']}}_cycles_gpu.mp4")
     ap.add_argument("--samples", type=int, default=int(CONFIG["samples"]))
     ap.add_argument("--frames", type=int, default=int(CONFIG["frames"]))
+    ap.add_argument("--sharpen", type=float, default=float(CONFIG["sharpen"]), help="restrained compositor detail sharpen [0.0, 0.35]")
     return ap.parse_args(argv)
 
 
 def _enable_cycles_gpu(sc: bpy.types.Scene, samples: int) -> None:
     sc.render.engine = "CYCLES"
-    sc.cycles.samples = samples
+    sc.cycles.samples = max(128, int(samples))
     sc.cycles.use_denoising = True
     sc.cycles.use_adaptive_sampling = True
+    sc.cycles.adaptive_threshold = 0.015
+    sc.cycles.pixel_filter_type = "BLACKMAN_HARRIS"
+    sc.cycles.filter_width = float(CONFIG.get("filter_width", 1.0))
     sc.cycles.max_bounces = 8
     sc.cycles.transmission_bounces = 8
     sc.view_settings.view_transform = "AgX"
@@ -302,6 +309,22 @@ def _enable_pixel_compositor(sc: bpy.types.Scene, pixel_scale: int = 4) -> None:
     nt.links.new(up.outputs["Image"], comp.inputs["Image"])
 
 
+def _enable_detail_sharpen_compositor(sc: bpy.types.Scene, amount: float) -> None:
+    amt = max(0.0, min(0.35, float(amount)))
+    if amt <= 0.0 or sc.use_nodes:
+        return
+    sc.use_nodes = True
+    nt = sc.node_tree
+    nt.nodes.clear()
+    rl = nt.nodes.new("CompositorNodeRLayers")
+    flt = nt.nodes.new("CompositorNodeFilter")
+    flt.filter_type = "SHARPEN"
+    flt.inputs["Fac"].default_value = amt
+    comp = nt.nodes.new("CompositorNodeComposite")
+    nt.links.new(rl.outputs["Image"], flt.inputs["Image"])
+    nt.links.new(flt.outputs["Image"], comp.inputs["Image"])
+
+
 def _add_area_light(
     name: str,
     loc: tuple[float, float, float],
@@ -323,7 +346,7 @@ def _add_area_light(
     return obj
 
 
-def build(out_path: str, samples: int, frames: int) -> None:
+def build(out_path: str, samples: int, frames: int, sharpen: float = 0.15) -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     sc = bpy.context.scene
     _enable_cycles_gpu(sc, samples=samples)
@@ -361,6 +384,7 @@ def build(out_path: str, samples: int, frames: int) -> None:
         cam_obj.location = (rad * math.sin(ang), -rad * math.cos(ang), 0.14 + 0.04 * u)
         cam_obj.keyframe_insert(data_path="location", frame=f)
 
+    _enable_detail_sharpen_compositor(sc, amount=sharpen)
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     bpy.ops.render.render(animation=True)
     print(json.dumps({{"status": "HOLD", "style_id": CONFIG["style_id"], "out": out_path, "frames": frames}}))
@@ -368,7 +392,7 @@ def build(out_path: str, samples: int, frames: int) -> None:
 
 if __name__ == "__main__":
     a = _parse_args()
-    build(a.out, a.samples, a.frames)
+    build(a.out, a.samples, a.frames, a.sharpen)
 '''
     ast.parse(src)
     return src
@@ -413,7 +437,7 @@ def _build_colab_notebook(bench: StyleBenchmark, script_name: str) -> dict[str, 
                 "!apt-get -qq update && apt-get -qq install -y xz-utils libxrender1 libxi6 libxxf86vm1 libxfixes3 libgl1\n",
                 "!pip -q install git+https://github.com/always7895/reelforge.git\n",
                 "# Run physically-based Cycles GPU render\n",
-                f"!blender -b --factory-startup --python-exit-code 1 -P {script_name} -- --out /content/reelforge_out/{bench.style_id}_cycles.mp4 --samples 96\n",
+                f"!blender -b --factory-startup --python-exit-code 1 -P {script_name} -- --out /content/reelforge_out/{bench.style_id}_cycles.mp4 --samples 128 --sharpen 0.15\n",
             ],
         },
         {

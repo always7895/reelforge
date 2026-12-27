@@ -228,6 +228,29 @@ def test_visual_excellence_image_directory_mode(tmp_path):
     assert rep_bad.overall_score < 60.0
 
 
+def test_visual_excellence_catches_soft_blur_denoiser_smear_and_colab_sharp_defaults(tmp_path):
+    """Blurred / OIDN denoiser-smeared frames must fail with SOFT_BLUR_DETAIL instead of scoring 95+."""
+    blurred_frames = [
+        cv2.GaussianBlur(_render_craft_scene(i % 5, 0.25 * i), (9, 9), 2.4)
+        for i in range(6)
+    ]
+    rep_soft = evaluate_visual_excellence(blurred_frames, "product_cinema_fooh")
+    assert rep_soft.verdict == "FAIL_TOY_QUALITY"
+    assert "SOFT_BLUR_DETAIL" in rep_soft.hard_defects
+    micro_axis = next(ax for ax in rep_soft.axes if ax.axis == "micro_contrast_sharpness")
+    assert micro_axis.score < 70.0
+    assert any(fx["defect"] == "SOFT_BLUR_DETAIL" for fx in rep_soft.fixes)
+
+    # Colab Blender Cycles recipe enforces sharp pixel filter_width=1.0, >=128 samples, and restrained sharpen option
+    out_dir = tmp_path / "sharp_colab"
+    cloud_recipes.generate_cloud_recipe("product_cinema_fooh", "colab", out_dir)
+    src = (out_dir / "render_product_cinema_fooh_cycles.py").read_text(encoding="utf-8")
+    assert '"filter_width": 1.0' in src
+    assert 'sc.cycles.pixel_filter_type = "BLACKMAN_HARRIS"' in src
+    assert "sc.cycles.samples = max(128, int(samples))" in src
+    assert "_enable_detail_sharpen_compositor" in src and "--sharpen" in src
+
+
 # ==================== 3. Flow + Colab Cloud Recipe Bridge ====================
 @pytest.mark.parametrize("style_id", ["luxury_editorial", "anime_cinematic_cm", "hd2d_pixel_diorama", "hyper_asmr_bev_food"])
 def test_cloud_recipe_colab_generates_ast_verified_cycles_and_notebook(style_id, tmp_path):

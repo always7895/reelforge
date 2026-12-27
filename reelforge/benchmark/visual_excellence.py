@@ -300,15 +300,26 @@ def _eval_dynamic_range(frames: list[np.ndarray], bench: StyleBenchmark) -> tupl
 def _eval_micro_contrast(frames: list[np.ndarray], bench: StyleBenchmark) -> tuple[AxisResult, list[dict[str, str]]]:
     lap_stds: list[float] = []
     local_stds: list[float] = []
+    hf_stds: list[float] = []
+    edge_p95s: list[float] = []
     for f in frames:
         gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
         lap = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
         lap_stds.append(float(np.std(lap)))
-        blur = cv2.GaussianBlur(gray, (9, 9), 0)
-        local_stds.append(float(np.std(gray - blur)))
+        blur_med = cv2.GaussianBlur(gray, (9, 9), 0)
+        local_stds.append(float(np.std(gray - blur_med)))
+        blur_fine = cv2.GaussianBlur(gray, (3, 3), 0)
+        hf_stds.append(float(np.std(gray - blur_fine)))
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        edge_p95s.append(float(np.percentile(np.hypot(gx, gy), 95.0)))
 
     med_lap = float(np.median(lap_stds))
     med_local = float(np.median(local_stds))
+    med_hf = float(np.median(hf_stds))
+    med_edge_p95 = float(np.median(edge_p95s))
+    acuity_ratio = med_hf / max(med_local, 1.0)
+
     combined = 0.65 * med_lap + 1.35 * med_local
     target = bench.thresholds.min_micro_contrast
     ratio = combined / max(target, 1.0)
@@ -326,6 +337,23 @@ def _eval_micro_contrast(frames: list[np.ndarray], bench: StyleBenchmark) -> tup
             "action": "Eliminate smooth plastic flat shading; add PBR surface roughness/normal micro-detail, crisp specular rim lighting, and optical focus acuity.",
         })
 
+    # Anti-blur / anti-denoiser-smear high-frequency acuity check (blocks soft/smeared renders from scoring 95+)
+    soft_blur = (med_hf < 3.4) or (acuity_ratio < 0.30 and med_hf < 5.5) or (med_edge_p95 < 32.0)
+    if soft_blur:
+        hf_pen = max(0.0, (3.4 - med_hf) * 10.0) + max(0.0, (0.30 - acuity_ratio) * 60.0)
+        score = _clamp(min(score, 64.0) - hf_pen)
+        defects.append("SOFT_BLUR_DETAIL")
+        fixes.append({
+            "axis": "micro_contrast_sharpness",
+            "defect": "SOFT_BLUR_DETAIL",
+            "current": f"hf_detail_std={med_hf:.2f}, acuity_ratio={acuity_ratio:.3f}, edge_p95={med_edge_p95:.1f}",
+            "target": "hf_detail_std>=3.4, acuity_ratio>=0.30, edge_p95>=32.0",
+            "action": (
+                "Tighten Cycles pixel filter_width to 1.0 (Blackman-Harris), raise Cycles samples (>=128) "
+                "to prevent OIDN denoiser smearing, and apply restrained high-frequency detail sharpening."
+            ),
+        })
+
     return (
         AxisResult(
             axis="micro_contrast_sharpness",
@@ -337,6 +365,9 @@ def _eval_micro_contrast(frames: list[np.ndarray], bench: StyleBenchmark) -> tup
                 "target_min_micro_contrast": target,
                 "median_laplacian_std": round(med_lap, 2),
                 "median_local_detail_std": round(med_local, 2),
+                "median_hf_detail_std": round(med_hf, 2),
+                "hf_acuity_ratio": round(acuity_ratio, 3),
+                "median_edge_grad_p95": round(med_edge_p95, 2),
             },
             defects=tuple(defects),
         ),
