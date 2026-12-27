@@ -32,7 +32,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pydantic import Field, model_validator
 
 from reelforge import hardware, memory
-from reelforge.audio.words import Word, Words, glue, join, match_keywords
+from reelforge.audio.words import Word, Words, glue, match_keywords
 from reelforge.backends.base import SHA256, Quiet, Versioned
 from reelforge.backends.threejs_fx import HEX, SafeArea, rgb
 from reelforge.media import DRAFT, EncodeError, Encoder, contrast, decode, is_media, luminance, probe, sha256_file, software
@@ -72,6 +72,7 @@ PRESETS = {
     "podcast_dual": {"color": "#F5F7FA", "highlight_color": "#FFD166", "backing": "edge_band", "word_motion": "spring_pop", "size": 0.074},
     "noir_type": {"color": "#F4F1EA", "highlight_color": "#E8B949", "backing": "clean_shadow", "word_motion": "none", "size": 0.064},
     "kinetic_bold": {"color": "#FFFFFF", "highlight_color": "#FFE03D", "keyword_color": "#FF9F43", "backing": "outline", "word_motion": "spring_pop", "size": 0.086},
+    "editorial_clean": {"color": "#FAFAFA", "highlight_color": "#F2C96B", "backing": "clean_shadow", "word_motion": "none", "size": 0.048},
 }
 _HEX_RE = re.compile(HEX)
 
@@ -200,9 +201,12 @@ class Card(Quiet):
     keywords: tuple[str, ...] = ()                # karaoke: optional power words highlighted with keyword_color (or highlight_color)
     keyword_color: str | None = Field(default=None, pattern=HEX)
     max_words_per_cue: int | None = Field(default=None, ge=1, le=12)  # karaoke: optional Hormozi short-phrase word cap
+    font_weight: int | None = Field(default=None, ge=100, le=900)     # optional Variable Font weight override (thin VFs auto-lock to 620)
+    strip_trailing_punct: bool = False                                # strip trailing 。/，/、 per editorial line (preserving ？/！)
     NEW: ClassVar[frozenset[str]] = frozenset({
         "mode", "words", "highlight_color", "word_motion", "second_line", "layer",
         "speaker_colors", "keywords", "keyword_color", "max_words_per_cue",
+        "font_weight", "strip_trailing_punct",
     })
 
     _preset = model_validator(mode="before")(preset)
@@ -394,15 +398,59 @@ def find_font() -> str:
     raise FileNotFoundError("no CJK font found; set REELFORGE_FONT")
 
 
-@lru_cache(maxsize=64)
-def _truetype_cached(font_file: str, size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(font_file, size)
+DEFAULT_VF_MIN_WEIGHT = 300
+DEFAULT_VF_LOCK_WEIGHT = 620
+_TRAILING_EDITORIAL_PUNCT = re.compile(r"[。，、]+$")
 
 
-def load_font(text: str, size: int, path: str | None = None) -> ImageFont.FreeTypeFont:
+def _strip_trailing_punct(text: str) -> str:
+    """Strip trailing 。/，/、 per line for clean editorial typography while preserving ？/? and ！/!."""
+    lines = [_TRAILING_EDITORIAL_PUNCT.sub("", ln.rstrip()) for ln in text.split("\n")]
+    cleaned = "\n".join(lines)
+    return cleaned if cleaned.strip() else text
+
+
+def _apply_vf_weight(font: ImageFont.FreeTypeFont, weight: int | None) -> ImageFont.FreeTypeFont:
+    """Lock Variable Font wght axis so thin-default VFs (e.g. wght=100) render crisp SemiBold (620)."""
+    try:
+        axes = font.get_variation_axes()
+    except (OSError, AttributeError, ValueError):
+        return font
+    if not axes:
+        return font
+
+    def _ax_name(ax: dict) -> str:
+        raw = ax.get("name", "")
+        return raw.decode("utf-8", "ignore").lower() if isinstance(raw, bytes) else str(raw).lower()
+
+    wght_idx = next((i for i, ax in enumerate(axes) if _ax_name(ax) in ("weight", "wght")), None)
+    if wght_idx is None:
+        return font
+    ax_w = axes[wght_idx]
+    default_w = int(ax_w.get("default", 400))
+    if weight is None and default_w >= DEFAULT_VF_MIN_WEIGHT:
+        return font
+    lo = int(ax_w.get("minimum", 100))
+    hi = int(ax_w.get("maximum", 900))
+    target = max(lo, min(hi, int(weight if weight is not None else DEFAULT_VF_LOCK_WEIGHT)))
+    coords = [int(ax.get("default", 0)) for ax in axes]
+    coords[wght_idx] = target
+    try:
+        font.set_variation_by_axes(coords)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return font
+
+
+@lru_cache(maxsize=96)
+def _truetype_cached(font_file: str, size: int, weight: int | None = None) -> ImageFont.FreeTypeFont:
+    return _apply_vf_weight(ImageFont.truetype(font_file, size), weight)
+
+
+def load_font(text: str, size: int, path: str | None = None, weight: int | None = None) -> ImageFont.FreeTypeFont:
     """The CJK font, or the one built into Pillow when there is none and the text does not need it."""
     try:
-        return _truetype_cached(path or find_font(), size)
+        return _truetype_cached(path or find_font(), size, weight)
     except FileNotFoundError:
         if CJK.search(text):
             raise
@@ -476,21 +524,26 @@ class CardLayer:
         self.pill_sweep = bool(words) and card.word_motion == "pill_sweep"
         self.pop = bool(words) and not self.pill_sweep and (bool(self._pop_curve) or self._has_emphasis)
         self._slotted = self.pop or self.pill_sweep
-        shown = join(w.word for w in words) if words else card.text
+        card_text = _strip_trailing_punct(card.text) if (not words and card.strip_trailing_punct) else card.text
+        tokens = glue(w.word for w in words) if words else []
+        if words and card.strip_trailing_punct and tokens:
+            cleaned_last = _strip_trailing_punct(tokens[-1])
+            if cleaned_last.strip():
+                tokens[-1] = cleaned_last
+        shown = "".join(tokens).strip() if words else card_text
         w, h, sa = tl.width, tl.height, tl.safe_area
         x0, x1 = round(sa.left * w), round((1 - sa.right) * w)
         y0, y1 = round(sa.top * h), round((1 - sa.bottom) * h)
         cur_frac = card.size
         size = round(cur_frac * min(w, h))
-        font = load_font(shown + card.second_line, size, font_path)
+        font = load_font(shown + card.second_line, size, font_path, weight=card.font_weight)
         missing = bytes(font.getmask("\U0010fffe"))
         if bad := [c for c in shown + card.second_line if not c.isspace() and bytes(font.getmask(c)) == missing]:
             raise ValueError(f"font has no glyph for {bad}")
-        tokens = glue(w.word for w in words) if words else []
 
         def _measure(frac: float):
             sz = round(frac * min(w, h))
-            fnt = load_font(shown + card.second_line, sz, font_path)
+            fnt = load_font(shown + card.second_line, sz, font_path, weight=card.font_weight)
             p_pad = round(sz * 0.4)
             rim_est = max(1, min(sz // 7, max(1, p_pad // 2)))
             near_est = max(1, sz // 20)
@@ -498,14 +551,14 @@ class CardLayer:
             self._pill_pad_y = max(5, near_est + rim_est + 2, round(sz * 0.16)) if self.pill_sweep else 0
             l_h = max(round(sz * 1.6), sz + 2 * self._pill_pad_y + 4) if self.pill_sweep else round(sz * 1.6)
             scales = {1.0, *self._pop_curve, *(self._emph_curve if self._has_emphasis else ())} if self.pop else {1.0}
-            self._fonts = {s: load_font(shown, round(sz * s), font_path) for s in scales} if self.pop else {1.0: fnt}
+            self._fonts = {s: load_font(shown, round(sz * s), font_path, weight=card.font_weight) for s in scales} if self.pop else {1.0: fnt}
             if words:
                 rws, wd = self._slots(tokens, x1 - x0 - 2 * p_pad) if self._slotted else (wrap_words(tokens, fnt, x1 - x0 - 2 * p_pad), 0)
                 lns = ["".join(tokens[i] for i in row).strip() for row in rws]
             else:
-                rws, lns, wd = [], wrap(card.text, fnt, x1 - x0 - 2 * p_pad), 0
+                rws, lns, wd = [], wrap(card_text, fnt, x1 - x0 - 2 * p_pad), 0
             sm = round(sz * 0.62)
-            und = load_font(card.second_line, sm, font_path) if card.second_line else None
+            und = load_font(card.second_line, sm, font_path, weight=card.font_weight) if card.second_line else None
             secs = wrap(card.second_line, und, x1 - x0 - 2 * p_pad) if und else []
             wd = max([wd or max(fnt.getlength(x) for x in lns), *(und.getlength(x) for x in secs)]) + 2 * p_pad
             tl_h = l_h * len(lns) + round(sm * 1.6) * len(secs) + 2 * (p_pad // 2)

@@ -372,13 +372,14 @@ def test_threejs_1_to_1_aspect_and_plan(tmp_path):
 # ==================== StylePack Registry ====================
 def test_styles_registry_all_8_packs_aliases_safe_areas_and_cli(monkeypatch, capsys):
     packs = styles.list_styles()
-    assert len(packs) == 17
+    assert len(packs) == 22
     ids = [p.id for p in packs]
     assert ids == [
         "blockbuster", "commercial_ad", "motion_2d", "cgi_3d",
         "anime_cel", "stick_whiteboard", "fresh_pastel", "storybook_25d",
         "vox_documentary", "noir_mystery", "podcast_split", "kinetic_editorial",
         "claymation_stopmo", "faceless_split", "saas_demo", "kinetic_lyric", "donghua_3d",
+        "hi_bit_pixel", "live2d_vtuber", "product_cinema_3d", "spatial_scan_3d", "procedural_mocap",
     ]
     for p in packs:
         # Frozen dataclass
@@ -446,7 +447,7 @@ def test_styles_registry_all_8_packs_aliases_safe_areas_and_cli(monkeypatch, cap
     # CLI outputs
     assert styles.main(["--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert len(payload["styles"]) == 17 and len(payload["aliases"]) == 4
+    assert len(payload["styles"]) == 22 and len(payload["aliases"]) == 14
     assert styles.main([]) == 0
     assert "blockbuster" in capsys.readouterr().out
     assert styles.main(["--style", "short_drama", "--json"]) == 0

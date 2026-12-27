@@ -1,4 +1,4 @@
-"""Declarative visual & audio StylePack registry (17 styles + 4 track aliases) and aspect-aware safe areas.
+"""Declarative visual & audio StylePack registry (22 styles + aliases + smart router) and aspect-aware safe areas.
 
   reelforge styles [--json] [--style NAME]
 
@@ -421,6 +421,115 @@ STYLE_PACKS: dict[str, StylePack] = {
         suite="short_drama",
         gpu_upgrade_note="Supply cel/webtoon plates via start/refs for on-twos parallax on CPU, or connect cloud ComfyUI (Wan 2.2 / VACE) for 3D donghua motion.",
     ),
+    "hi_bit_pixel": StylePack(
+        id="hi_bit_pixel",
+        title="Hi-Bit Pixel 3D",
+        title_zh="高清像素 3D",
+        honesty_tier="native_cpu",
+        lut=None,
+        grain=0.0,
+        letterbox="none",
+        caption_preset="bold_pop",
+        audio_mood="playful_pluck",
+        default_sfx="ui_pop",
+        default_engine="mini3d",
+        canvas2d_mode="flat_infographic",
+        canvas2d_params={"mode": "flat_infographic", "variant": "default"},
+        camera="moving",
+        cadence=2,
+        prompt_style_prefix="Crisp hi-bit 3D pixel art render, 4x4 ordered Bayer dithering, quantized retro palette, nearest-neighbor sharp edges, 12fps rhythm",
+        transitions=("slide", "glitch_cut", "whip"),
+        suite="general_creative",
+        gpu_upgrade_note="Native deterministic CPU 3D-to-pixel rendering via mini3d + puppet2d 8-direction sprite sheets; no GPU required.",
+        ai_upgrade="never",
+    ),
+    "live2d_vtuber": StylePack(
+        id="live2d_vtuber",
+        title="Live2D / 2.5D VTuber",
+        title_zh="2.5D Live2D 虛擬角色",
+        honesty_tier="native_cpu",
+        lut="cel_vivid",
+        grain=0.1,
+        letterbox="none",
+        caption_preset="anime_outline",
+        audio_mood="upbeat_pulse",
+        default_sfx="ui_pop",
+        default_engine="puppet2d",
+        canvas2d_mode="manga_motion",
+        canvas2d_params={"mode": "manga_motion", "cadence": 1},
+        camera="moving",
+        cadence=1,
+        prompt_style_prefix="Layered 2.5D Live2D anime character portrait, smooth breathing and blinking, secondary hair sway, audio-driven mouth sync",
+        transitions=("slide_cover", "dissolve", "whip"),
+        suite="general_creative",
+        gpu_upgrade_note="Native deterministic CPU layered puppet animation with RMS lip-sync via puppet2d; supply custom RGBA layers or connect cloud I2V.",
+    ),
+    "product_cinema_3d": StylePack(
+        id="product_cinema_3d",
+        title="Product Cinema 3D",
+        title_zh="電影級 3D 產品大片",
+        honesty_tier="native_cpu",
+        lut="commercial_clean",
+        grain=0.15,
+        letterbox="none",
+        caption_preset="editorial_clean",
+        audio_mood="upbeat_pulse",
+        default_sfx="camera_shutter",
+        default_engine="mini3d",
+        canvas2d_mode="ken_burns_25d",
+        canvas2d_params={"mode": "ken_burns_25d", "motion": "specular_sweep"},
+        camera="moving",
+        cadence=1,
+        prompt_style_prefix="Luxury 3D product commercial studio, 3-point softbox lighting, continuous orbital macro camera, seamless loop, clean editorial typography",
+        transitions=("match_zoom", "dip_dark", "dissolve"),
+        suite="commercial_brand",
+        gpu_upgrade_note="Native pure-CPU 3D hero rendering via mini3d with seamless loop, or compile headless Blender scripts via blender_skills.",
+        ai_upgrade="hybrid_3d",
+    ),
+    "spatial_scan_3d": StylePack(
+        id="spatial_scan_3d",
+        title="Spatial Scan & City 3D",
+        title_zh="真實尺度空間與城市 3D",
+        honesty_tier="native_cpu",
+        lut="cool_tech",
+        grain=0.25,
+        letterbox="none",
+        caption_preset="cinema_minimal",
+        audio_mood="epic_brass_pad",
+        default_sfx="air_swell",
+        default_engine="mini3d",
+        canvas2d_mode="flat_infographic",
+        canvas2d_params={"mode": "flat_infographic", "variant": "default"},
+        camera="moving",
+        cadence=1,
+        prompt_style_prefix="Metric-scale 3D architectural interior and procedural skyscraper skyline flyover, atmospheric sunlight haze, smooth aerial dolly",
+        transitions=("luma_wipe", "match_zoom", "dissolve"),
+        suite="tech_explainer",
+        gpu_upgrade_note="Native pure-CPU city grid flyover via mini3d, or compile metric-scale room/city bpy scripts via blender_skills.",
+        ai_upgrade="hybrid_3d",
+    ),
+    "procedural_mocap": StylePack(
+        id="procedural_mocap",
+        title="Procedural Mocap & 52 Expressions",
+        title_zh="程序化動作與 52 表情",
+        honesty_tier="native_cpu",
+        lut="commercial_clean",
+        grain=0.1,
+        letterbox="none",
+        caption_preset="bold_pop",
+        audio_mood="upbeat_pulse",
+        default_sfx="ui_pop",
+        default_engine="puppet2d",
+        canvas2d_mode="stick_figure",
+        canvas2d_params={"mode": "stick_figure", "canvas": "whiteboard_paper"},
+        camera="moving",
+        cadence=1,
+        prompt_style_prefix="Keyframe-free procedural character motion rig with 52 ARKit facial blendshapes, natural gesture waves, studio inspection lighting",
+        transitions=("slide_cover", "match_zoom", "dissolve"),
+        suite="tech_explainer",
+        gpu_upgrade_note="Native CPU procedural gestures & 52-blendshape expression engine via puppet2d, plus headless Blender turnaround rig via blender_skills.",
+        ai_upgrade="hybrid_3d",
+    ),
 }
 
 STYLE_ALIASES: dict[str, str] = {
@@ -428,7 +537,56 @@ STYLE_ALIASES: dict[str, str] = {
     "documentary": "vox_documentary",
     "tech_explainer": "motion_2d",
     "podcast_clip": "podcast_split",
+    "pixel": "hi_bit_pixel",
+    "hi_bit": "hi_bit_pixel",
+    "vtuber": "live2d_vtuber",
+    "live2d": "live2d_vtuber",
+    "product_3d": "product_cinema_3d",
+    "astra": "product_cinema_3d",
+    "blender_city": "spatial_scan_3d",
+    "spatial_3d": "spatial_scan_3d",
+    "mocap": "procedural_mocap",
+    "bob": "product_cinema_3d",
 }
+
+_STYLE_ROUTE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("hi_bit_pixel", ("pixel", "hi-bit", "hi_bit", "8-bit", "16-bit", "sprite", "bayer", "dither", "像素", "精靈圖", "點陣")),
+    ("live2d_vtuber", ("live2d", "vtuber", "2.5d character", "lip sync", "avatar", "虛擬主播", "虛擬角色", "立繪")),
+    ("product_cinema_3d", ("product 3d", "product cinema", "3d product", "packshot", "astra", "luxury ad", "silent editorial", "產品大片", "3d產品", "3d盒", "精品廣告")),
+    ("spatial_scan_3d", ("skyscraper", "city flyover", "spatial", "metric room", "architecture", "blender city", "城市飛越", "摩天城", "空間重建", "建築")),
+    ("procedural_mocap", ("mocap", "blendshape", "52 expression", "arkit", "procedural motion", "turnaround", "動作捕捉", "程序化動作", "52表情")),
+    ("donghua_3d", ("donghua", "webtoon", "國漫", "條漫")),
+    ("anime_cel", ("anime", "manga", "cel", "二次元", "動漫", "漫畫")),
+    ("claymation_stopmo", ("clay", "stop-motion", "stopmo", "黏土", "定格")),
+    ("stick_whiteboard", ("stick figure", "whiteboard", "火柴人", "白板")),
+    ("vox_documentary", ("vox", "documentary", "explainer", "紀實", "紀錄片", "科普")),
+    ("noir_mystery", ("noir", "mystery", "detective", "懸疑", "黑金", "推理")),
+    ("podcast_split", ("podcast", "interview", "播客", "訪談")),
+    ("kinetic_lyric", ("lyric", "music video", "歌詞", "節拍文字")),
+    ("kinetic_editorial", ("kinetic", "swiss", "排版", "字體動畫")),
+    ("saas_demo", ("saas", "screen demo", "ui demo", "產品演示", "錄屏")),
+    ("faceless_split", ("faceless", "split-screen", "分屏")),
+    ("cgi_3d", ("cgi", "threejs", "3d render", "webgl")),
+    ("blockbuster", ("blockbuster", "cinema", "drama", "電影", "短劇", "大片")),
+    ("storybook_25d", ("storybook", "parallax", "繪本", "視差")),
+    ("fresh_pastel", ("pastel", "minimal", "小清新", "極簡")),
+    ("motion_2d", ("motion graphics", "mg", "2d動畫", "資訊圖")),
+    ("commercial_ad", ("commercial", "ad", "brand", "廣告", "帶貨")),
+)
+
+
+def route_style(intent: str, *, default: str = "commercial_ad") -> StylePack:
+    """Route a natural-language creative intent (EN/ZH) to the best matching canonical StylePack."""
+    text = (intent or "").strip().lower()
+    if not text:
+        return get_style(default)
+    direct = text.replace("-", "_").replace(" ", "_")
+    if direct in STYLE_PACKS or direct in STYLE_ALIASES:
+        return get_style(direct)
+    for style_id, keywords in _STYLE_ROUTE_KEYWORDS:
+        if any(kw in text for kw in keywords):
+            return get_style(style_id)
+    return get_style(default)
 
 _PREFERRED_CAPTION_PRESETS: dict[str, str] = {
     "vox_documentary": "vox_highlight",
@@ -476,7 +634,7 @@ def get_style(name: str) -> StylePack:
 
 
 def list_styles() -> list[StylePack]:
-    """Return all 17 canonical StylePacks with runtime-resolved availability."""
+    """Return all 22 canonical StylePacks with runtime-resolved availability."""
     return [_resolve_pack(p) for p in STYLE_PACKS.values()]
 
 
