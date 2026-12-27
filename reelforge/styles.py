@@ -649,8 +649,24 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="reelforge styles", description=__doc__.splitlines()[0])
     ap.add_argument("--json", action="store_true", dest="as_json", help="print styles as JSON")
     ap.add_argument("--style", help="inspect a single style id or alias")
+    ap.add_argument("--matrix", action="store_true", help="inspect the 100-style composable matrix")
+    ap.add_argument("--category", default="", help="with --matrix: filter by category")
+    ap.add_argument("--tier", default="", help="with --matrix: filter by honesty tier")
+    ap.add_argument("--compose", default="", help="resolve a '+' composed style matrix expression")
     a = ap.parse_args(argv)
     try:
+        if a.matrix or a.compose:
+            from reelforge import styles_matrix
+            sm_argv: list[str] = []
+            if a.compose:
+                sm_argv += ["--compose", a.compose]
+            if a.category:
+                sm_argv += ["--category", a.category]
+            if a.tier:
+                sm_argv += ["--tier", a.tier]
+            if a.as_json:
+                sm_argv.append("--json")
+            return styles_matrix.main(sm_argv)
         if a.style:
             pack = get_style(a.style)
             if a.as_json:

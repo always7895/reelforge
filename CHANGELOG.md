@@ -2,6 +2,15 @@
 
 ## 繁體中文
 
+### v6.3.0
+
+- **100 風格正交組合矩陣（`reelforge/styles_matrix.py`, `reelforge styles --matrix` / `styles-matrix`）**：Clean-Room 擴充為 10 大類 × 10 支 = **100 種可組合視覺風格**（涵蓋電影敘事、商業產品、立體紙藝 `papercraft`、空間 `3DGS`、UI `Shotcraft`、動態 2D、動漫插畫、`Manim` 數科、膠片復古與社群鉤子），支援 `+` 正交修飾語組合，每支均映射至既有 22 `StylePack` 與 7 賽道 `STYLE_BENCHMARKS`。
+- **Shotcraft 36 鏡頭配方、12 法則彈簧物理與 One-Take 單鏡連續攝影機（`reelforge/motion/physics.py`, `shotcraft.py`, `opencut_remotion.py` v2）**：內建閉式二階阻尼彈簧求解器與 12 動畫法則參數曲線、36 張核心鏡頭配方卡、單一連續空間攝影機軌跡編譯器（反投影片硬切）、決定性 HTML-to-Video 編譯器（零 `rAF`/`Math.random`）、純 CPU 多子幀動態模糊渲染與 `reelforge.remotion.props.v2` 純資料匯出。
+- **原生 Blender-in-the-Loop ＋ Blender MCP 雙模四通道（`reelforge/backends/blender_stage.py`, `reelforge blender-stage`）**：整合 `dry_run_bundle`、`colab_gpu`、`local_cpu`（強制鎖定 CPU 遵守 `REELFORGE_DISABLE_LOCAL_GPU=1`）與 `blender_mcp`（僅限 `127.0.0.1`/`localhost` loopback JSON-RPC＋AST 安全白名單），內建 `BLACKMAN_HARRIS filter_width=1.0` 與 `Khronos PBR Neutral` 抗模糊色彩管理預設。
+- **五大純 CPU「去 AI 味」審美硬閘（`reelforge/qa/anti_slop.py`, `reelforge anti-slop`, `benchmark-style --with-anti-slop`）**：量化偵測紫藍霓虹平滑漸層、機械對稱幻燈片、AI 套話／型錄腔／Emoji 濫用、藥丸卡片過載與跨片同質化，原生併入 `benchmark-style` 並於 `NOTICE.md` 致謝 Clean-Room 概念靈感。
+- **SAM 3（L2 授權鎖）＋ Real-ESRGAN（L1）強化與去背橋接（`reelforge/backends/enhance_stage.py`, `reelforge enhance-stage`）**：登錄 `MODEL_LICENSES["sam3"]`（L2 商業使用須顯式確認，預設 L1 `sam2_birefnet`），提供雲端／Colab／ComfyUI 工作流範本與純 CPU Lanczos＋Unsharp 決定性降級路徑（100% 幀數守恆）。
+- **五件套製作聖經生成器與 MCP／Skill 升級（`reelforge/planner/production_bible.py`, `reelforge produce-bible`, `autopilot --bible-dir`, `mcp_server.py`）**：一鍵產出 `01_SCREENPLAY.md`、`02_SCRIPT.md`、`03_STORYBOARD.json/.md`、`04_BLENDER_STAGE.json`、`05_VIRAL_BENCHMARK_AUDIT.json`（支援自訂 `--viral-corpus` 語料對標，`UNVERIFIED` 預測鎖定）與可直接執行之 `brief.json`；MCP 擴充至 8 個不可發布工具，5 份 `SKILL.md` 精簡壓縮至 `<= 3,150 B`（嚴守 `<= 3,200 B`）。
+
 ### v6.2.0
 
 - **同賽道 × 多畫風破億爆款對標註冊表（`reelforge/benchmark/style_benchmarks.py`）**：內建 **7 大主流視覺賽道**（`luxury_editorial`、`hyper_asmr_bev_food`、`product_cinema_fooh`、`anime_cinematic_cm`、`hd2d_pixel_diorama`、`kinetic_explainer`、`silent_hook_twist`）與 **30 則**公開查核爆款檔案（純開源零私密品牌），每組皆定義可量化硬門檻（`first_motion_s`、`asl_range_s`、`min_distinct_transitions`、`max_repeat_shot_ratio`、`min_dynamic_range_luma`、`min_micro_contrast`、`min_text_free_ratio`、`min_wcag_contrast`）與攝影／光影／色彩／音訊配置。
@@ -299,6 +308,15 @@
 - 五組 Skills、單一指令入口 `framecraft`、涵蓋壓縮包的隱私掃描。
 
 ## English
+
+### v6.3.0
+
+- **100-Style Composable Cinema & Visual Grammar Matrix (`reelforge/styles_matrix.py`, `reelforge styles --matrix` / `styles-matrix`)**: Clean-Room expansion into 10 categories x 10 styles (**100 orthogonal composable styles** spanning cinema narrative, commercial product, papercraft, 3DGS spatial, product UI Shotcraft, editorial 2D, anime/illustration, Manim math/data, film retro, and social creator hooks) with `+` modifier composition and full mapping to the 22 canonical `StylePack`s and 7-track `STYLE_BENCHMARKS`.
+- **Shotcraft 36 Recipes, 12-Principle Spring Physics & One-Take Continuous Camera (`reelforge/motion/physics.py`, `shotcraft.py`, `opencut_remotion.py` v2)**: Analytical 2nd-order damped spring solver, 12 parameterized animation principles, 36 structured Shot Recipes, continuous single-camera spatial choreography (zero slide-deck jumps), deterministic HTML-to-Video compiler (zero `rAF`/`Math.random`), offline pure-CPU multi-subframe renderer, and `reelforge.remotion.props.v2` data export.
+- **Native Blender-in-the-Loop + Blender MCP 4-Mode Bridge (`reelforge/backends/blender_stage.py`, `reelforge blender-stage`)**: Unified `dry_run_bundle`, `colab_gpu`, `local_cpu` (strictly locked to CPU under `REELFORGE_DISABLE_LOCAL_GPU=1`), and loopback-only `blender_mcp` JSON-RPC bridge with AST safety whitelist, `BLACKMAN_HARRIS filter_width=1.0`, and `Khronos PBR Neutral` defaults.
+- **5-Dimension Pure-CPU Anti-AI-Slop Hard Gate (`reelforge/qa/anti_slop.py`, `reelforge anti-slop`, `benchmark-style --with-anti-slop`)**: Quantitatively catches neon purple-blue smooth slop blobs, rigid mirror-symmetric slideshow stiffness, AI cliches/catalog drone/emoji spam, pill-badge card clutter, and cross-project template monotony; wired into `benchmark-style` with Clean-Room concept attribution in `NOTICE.md`.
+- **SAM 3 (L2 Gated) + Real-ESRGAN (L1) Enhance & Matte Stage Bridge (`reelforge/backends/enhance_stage.py`, `reelforge enhance-stage`)**: Registered `MODEL_LICENSES["sam3"]` as L2 (requiring explicit commercial confirmation; L1 default `sam2_birefnet`), bundled ComfyUI workflow template, and deterministic pure-CPU Lanczos+Unsharp fallback with 100% frame conservation.
+- **5-Piece Production Bible Generator, MCP Expansion & Lean Skills (`reelforge/planner/production_bible.py`, `reelforge produce-bible`, `autopilot --bible-dir`, `mcp_server.py`)**: Generates `01_SCREENPLAY.md`, `02_SCRIPT.md`, `03_STORYBOARD.json/.md`, `04_BLENDER_STAGE.json`, `05_VIRAL_BENCHMARK_AUDIT.json` (with custom `--viral-corpus` benchmarking and `UNVERIFIED` forecasts), and executable `brief.json`; expanded MCP server to 8 non-publishing tools and tightened all 5 `SKILL.md` files under the `<= 3,200 B` prose hygiene budget.
 
 ### v6.2.0
 

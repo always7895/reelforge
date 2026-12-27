@@ -110,6 +110,23 @@ class PackArgs(Strict):
     provenance: str | None = Field(default=None, description="Default: provenance.json next to the film")
 
 
+class ProduceBibleArgs(Strict):
+    topic: str = Field(min_length=1, description="Subject or product concept for the 5-piece production bible")
+    out: str = OUT
+    style: str = Field(default="luxury_editorial", min_length=1, description="Style matrix id, benchmark id, or StylePack id")
+    seconds: float = Field(default=24.0, ge=12.0, le=60.0)
+    aspect: Literal["9:16", "16:9", "1:1"] = "9:16"
+    viral_corpus: str | None = Field(default=None, description="Optional local JSON path inside root with custom numeric benchmarks")
+    silent_luxury: bool = False
+
+
+class AntiSlopArgs(Strict):
+    video: str | None = Field(default=None, description="Optional path of film inside root to audit")
+    texts: tuple[str, ...] = Field(default=(), description="Optional copy lines to check for AI cliches, catalog drone, and emoji clutter")
+    style: str = Field(default="", description="Optional style id")
+    strict: bool = False
+
+
 # ---------- tools ----------
 class Workspace:
     """The tools, limited to one folder."""
@@ -338,6 +355,29 @@ class Workspace:
         return {"status": "HOLD" if any(r.status == "dry_run" for r in rows) else "FAIL", "sent": False, "rights": rights, "platforms": [r.model_dump() for r in rows],
                 "files": self.files(out), "note": RULE}
 
+    def produce_bible(self, a: ProduceBibleArgs) -> dict:
+        from reelforge.planner.production_bible import produce_bible as _produce_bible
+
+        corpus = self.file(a.viral_corpus) if a.viral_corpus else None
+        out = self.folder(a.out)
+        res = _produce_bible(
+            topic=a.topic,
+            style=a.style,
+            seconds=a.seconds,
+            aspect=a.aspect,
+            out_dir=out,
+            viral_corpus=corpus,
+            silent_luxury=a.silent_luxury,
+        )
+        return {**res, "files": self.files(out), "note": RULE}
+
+    def anti_slop(self, a: AntiSlopArgs) -> dict:
+        from reelforge.qa.anti_slop import audit_anti_slop
+
+        film = self.media(a.video) if a.video else None
+        rep = audit_anti_slop(video=film, texts=a.texts, style_id=a.style, strict=a.strict)
+        return rep.to_dict() | {"note": RULE}
+
 
 class Tool(NamedTuple):
     args: type[Strict]
@@ -363,6 +403,11 @@ TOOLS = {
     "reelforge_prepare_publish_pack": Tool(PackArgs, Workspace.pack, True, "Prepare an upload package (dry run)",
                                             "Check a film against platform limits, audit its rights in provenance.json and write an upload package. "
                                             "DRY RUN only: nothing is ever sent."),
+    "reelforge_produce_bible": Tool(ProduceBibleArgs, Workspace.produce_bible, True, "Generate a 5-piece production bible",
+                                     "Generate 01_SCREENPLAY.md, 02_SCRIPT.md, 03_STORYBOARD.json/.md, 04_BLENDER_STAGE.json, "
+                                     "05_VIRAL_BENCHMARK_AUDIT.json (UNVERIFIED forecast) and brief.json inside a new folder. Always HOLD."),
+    "reelforge_anti_slop": Tool(AntiSlopArgs, Workspace.anti_slop, False, "Run the 5-dimension anti-AI-slop gate",
+                                 "Audit a film and/or copy offline on CPU for neon slop gradients, slideshow stiffness, AI cliches, and card clutter."),
 }
 
 

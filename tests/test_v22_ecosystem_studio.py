@@ -129,13 +129,13 @@ def _make_lip_video(
 
 # ==================== M2.6: Version, Hard Locks & Backward Compatibility ====================
 def test_m26_version_and_hard_locks():
-    assert reelforge.__version__ == "6.2.0"
+    assert reelforge.__version__ == "6.3.0"
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "6.2.0"' in pyproject
+    assert 'version = "6.3.0"' in pyproject
     block = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
     deps = [line.strip() for line in block.splitlines() if line.strip() and not line.strip().startswith("#")]
     assert len(deps) == 5
-    assert len(MCP_TOOLS) == 6
+    assert len(MCP_TOOLS) == 8
     # JobSpec cache_key remains identical to v1.3 / v2.1
     j = JobSpec(id="a", project="p", kind="fx", params={"effect": "nebula"})
     assert cache_key("procedural", j, None) == "ab53146feccefead17c24ff57e30d076aa4aa60ea0b7bd5218dd2bfd4c4dabb3"
@@ -143,7 +143,7 @@ def test_m26_version_and_hard_locks():
     assert callable(net_guard.build_safe_opener) and callable(net_guard.urlopen_safe)
     # Zero hype claims in metadata and docs
     meta = json.loads((ROOT / "GITHUB_METADATA_BILINGUAL.json").read_text(encoding="utf-8"))
-    assert meta["release"]["tag"] == "v6.2.0"
+    assert meta["release"]["tag"] == "v6.3.0"
     assert not enforced_rules._HYPE_RX.search(meta["release"]["notes"])
 
 

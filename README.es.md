@@ -22,8 +22,8 @@ reelforge autopilot examples/templates/podcast_clip/brief.json --out out/podcast
 Instala `reelforge` directamente desde su etiqueta oficial en GitHub (requiere Python 3.11+ y `git`):
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.2.0"
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.2.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.3.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.3.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```

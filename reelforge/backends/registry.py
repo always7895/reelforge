@@ -66,6 +66,10 @@ MODEL_LICENSES: dict[str, ModelLicense] = {
     "wan_animate": ModelLicense("wan_animate", "L1", "allowed", "Apache-2.0", "Wan-Animate character replacement (Apache-2.0); requires explicit face consent_recorded=True"),
     "wan_s2v": ModelLicense("wan_s2v", "L1", "allowed", "Apache-2.0", "Wan-S2V speech-to-video (Apache-2.0); requires explicit face/voice consent_recorded=True"),
     # L2: Conditional (revenue cap, regional exclusions, subscription tier, or dataset caveats)
+    "sam3": ModelLicense(
+        "sam3", "L2", "unknown", "Meta-SAM-License",
+        "Meta custom SAM 3 license; verify commercial terms or use L1 sam2 + birefnet",
+    ),
     "ltx_video": ModelLicense("ltx_video", "L2", "unknown", "LTX-Community", "Commercial allowed under $10M annual revenue cap"),
     "ltx_2": ModelLicense("ltx_2", "L2", "unknown", "LTX-2-Community", "LTX-2 / LTX-2.5 synced AV + Retake; commercial allowed under $10M annual revenue cap"),
     "moss_tts_builtin": ModelLicense(

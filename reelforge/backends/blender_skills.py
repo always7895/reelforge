@@ -49,6 +49,14 @@ def _reset_scene(width: int, height: int, fps: int, frames: int, out_path: str, 
         sc.cycles.device = "CPU"
         sc.cycles.samples = 48
         sc.cycles.use_denoising = True
+        sc.cycles.pixel_filter_type = "BLACKMAN_HARRIS"
+        sc.cycles.filter_width = 1.0
+    for vt in ("Khronos PBR Neutral", "AgX", "Filmic", "Standard"):
+        try:
+            sc.view_settings.view_transform = vt
+            break
+        except Exception:
+            continue
     return sc
 
 
