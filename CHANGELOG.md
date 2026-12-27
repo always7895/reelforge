@@ -2,6 +2,14 @@
 
 ## 繁體中文
 
+### v6.1.0
+
+- **22 套 StylePack 與智慧意圖路由（`reelforge/styles.py`）**：由 17 套擴充至 **22 套** StylePack（新增 `hi_bit_pixel`、`live2d_vtuber`、`product_cinema_3d`、`spatial_scan_3d`、`procedural_mocap`）與 14 組別名，並新增 `route_style(intent)` 中英創意意圖路由。
+- **純 CPU 3D 與高階像素後端（`reelforge/backends/mini3d.py`）**：零額外依賴純 NumPy 3D 算圖，支援 `product_box`（自訂正面 UV 貼圖）、`primitives`、`city_grid` 摩天城飛越、三點光與接觸陰影、`seamless_loop` 及一鍵 4x4 有序 Bayer 抖動像素著色器。
+- **純 CPU 2.5D Live2D、52 表情與 8 方向精靈圖後端（`reelforge/backends/puppet2d.py`）**：分層角色骨架呼吸／眨眼／次級擺動／手勢、PCM WAV RMS 對嘴包絡、52 組 ARKit 混合形狀與插值、以及 8 方向像素精靈圖切片器。
+- **純程式碼 AST 驗證無頭 Blender 編譯器（`reelforge/backends/blender_skills.py`）**：支援 `product_cinema`、`cinematic_city`、`spatial_room`、`character_turnaround`（52 形狀鍵）四條管線，內建 AST 語法與安全呼叫硬閘。
+- **Editorial Variable Font 排版與第 4 份 Skill（`master_assembler.py`, `_skills/universal-style-mastery/SKILL.md`）**：新增 `editorial_clean` 預設、Thin 預設 Variable Font 自動鎖重 SemiBold（620）、`Card.font_weight` 與 `Card.strip_trailing_punct`（相容 v1.3 `Quiet`），並打包第 4 份精簡 Skill。
+
 ### v6.0.0
 
 - **實證純 CPU 位元精確加速**：修復 `autopilot.py:named()` 百萬字串 Tuple 展開熱點使 `Brief.model_validate` 提速 **2,226x**（`1,017.0 ms -> 0.457 ms`）；`tools/privacy_scan.py` 二進位預篩＋多行程提速 **6.84x**；`canvas2d` ROI RGBA 文字貼圖＋拍點快取提速 **3.07x–4.33x**；`qa/stream_bus.run_gates_single_pass()` 單次解碼驅動多閘門提速 **2.53x**；`procedural` 保序 8 執行緒並行提速 **2.21x**；`audio_master` 單行程 `asplit=2` 提速 **1.56x**；`master_assembler` 父 `Card` 有限 RAM 單 Pass 前瞻環＋`.cube` 快取提速 **1.52x**（與 2-Pass MP4 SHA-256 及 `render_regression` 100% 位元一致）。
@@ -284,6 +292,14 @@
 - 五組 Skills、單一指令入口 `framecraft`、涵蓋壓縮包的隱私掃描。
 
 ## English
+
+### v6.1.0
+
+- **22 StylePacks & Smart Intent Router (`reelforge/styles.py`)**: Expanded from 17 to **22** canonical StylePacks (`hi_bit_pixel`, `live2d_vtuber`, `product_cinema_3d`, `spatial_scan_3d`, `procedural_mocap`) with 14 aliases and bilingual `route_style(intent)` intent routing.
+- **Pure-CPU 3D & Hi-Bit Pixel Backend (`reelforge/backends/mini3d.py`)**: Zero-dependency NumPy 3D renderer supporting `product_box` (with UV front texture), `primitives`, `city_grid` skyline flyovers, 3-point lighting, contact shadows, `seamless_loop`, and 1-click 4x4 ordered-Bayer hi-bit pixel shader.
+- **Pure-CPU 2.5D Live2D, 52 Blendshapes & 8-Dir Sprite Backend (`reelforge/backends/puppet2d.py`)**: Layered puppet animation (breathing, blinking, secondary hair sway, gestures), PCM WAV RMS lip-sync envelope, 52 ARKit blendshape presets & interpolation, and an 8-direction pixel sprite-sheet slicer.
+- **AST-Verified Headless Blender Compiler (`reelforge/backends/blender_skills.py`)**: Pure-code `bpy` script compiler for `product_cinema`, `cinematic_city`, `spatial_room`, and `character_turnaround` (52 shape keys) with AST syntax and unsafe-call guards.
+- **Editorial Variable Font Typography & 4th Bundled Skill (`master_assembler.py`, `_skills/universal-style-mastery/SKILL.md`)**: Added `editorial_clean` preset, automatic SemiBold (620) locking for thin-default Variable Fonts, `Card.font_weight` & `Card.strip_trailing_punct` (preserving v1.3 `Quiet` compatibility), plus the 4th lean bundled skill.
 
 ### v4.1.0
 

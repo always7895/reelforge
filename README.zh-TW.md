@@ -22,7 +22,7 @@ reelforge autopilot examples/templates/podcast_clip/brief.json --out out/podcast
 從 GitHub 標記版本直接安裝 `reelforge`（需要 `git`）：
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.0.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.1.0"
 ```
 
 ReelForge v3.2.0（前身為 FrameCraft）採用無衝突的 `reelforge` 套件與指令名稱，自動一次性遷移 `~/.framecraft` 既有的收據與帳本，並保留舊版 `FRAMECRAFT_*` 環境變數向下相容。執行 `reelforge doctor` 可檢查安裝、FFmpeg、人臉偵測器與各引擎狀態。
@@ -38,7 +38,7 @@ ReelForge 檢查的是結構：前 2 秒有沒有動、節奏、字看不看得�
 需要 Python 3.11 以上。FFmpeg 用系統現有的，或由 `ffmpeg` 選用套件提供；有 `ffprobe` 就用，沒有也能跑。
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.0.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.1.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```
@@ -123,6 +123,7 @@ reelforge publish --video film.mp4 --platforms all --meta examples/publish_meta.
 | [cloud-video-production](reelforge/_skills/cloud-video-production/SKILL.md) | 從企劃到發布包、選後端、音效擬真、組裝 |
 | [hook-lab](reelforge/_skills/hook-lab/SKILL.md) | 設計鉤子、單一變因變體、防重複節奏檢查 |
 | [creator-visual-grammar](reelforge/_skills/creator-visual-grammar/SKILL.md) | 字幕風格、轉場、調色、分割畫面、決定性特效 |
+| [universal-style-mastery](reelforge/_skills/universal-style-mastery/SKILL.md) | 22 大 StylePack 路由（`route_style`）、純 CPU `mini3d`／`puppet2d`、Blender `bpy` 編譯與 `editorial_clean` VF 排版 |
 
 其餘 4 份冗餘手冊已依預註冊 3x3 盲測消融裁除（[docs/PROSE_AUDIT_AND_ABLATION.md](docs/PROSE_AUDIT_AND_ABLATION.md)），可機械化規則已轉為 `reelforge schema`、`reelforge lint-rules`、`reelforge audio-realism` 與 `reelforge rhythm`。
 
