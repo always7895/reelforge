@@ -49,7 +49,7 @@ def _write_test_wav(path: Path, seconds: float = 1.0, sr: int = 16000) -> Path:
 
 # ==================== 1. Version, 22 StylePacks, 14 Aliases & Smart Router ====================
 def test_version_22_styles_and_route_style():
-    assert reelforge.__version__ == "6.2.0"
+    assert reelforge.__version__ == "6.3.0"
     packs = styles.list_styles()
     assert len(packs) == 22
     new_five = {"hi_bit_pixel", "live2d_vtuber", "product_cinema_3d", "spatial_scan_3d", "procedural_mocap"}

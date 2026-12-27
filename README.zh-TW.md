@@ -22,7 +22,7 @@ reelforge autopilot examples/templates/podcast_clip/brief.json --out out/podcast
 從 GitHub 標記版本直接安裝 `reelforge`（需要 `git`）：
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.2.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.3.0"
 ```
 
 ReelForge v3.2.0（前身為 FrameCraft）採用無衝突的 `reelforge` 套件與指令名稱，自動一次性遷移 `~/.framecraft` 既有的收據與帳本，並保留舊版 `FRAMECRAFT_*` 環境變數向下相容。執行 `reelforge doctor` 可檢查安裝、FFmpeg、人臉偵測器與各引擎狀態。
@@ -38,7 +38,7 @@ ReelForge 檢查的是結構：前 2 秒有沒有動、節奏、字看不看得�
 需要 Python 3.11 以上。FFmpeg 用系統現有的，或由 `ffmpeg` 選用套件提供；有 `ffprobe` 就用，沒有也能跑。
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.2.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.3.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```
@@ -394,6 +394,8 @@ reelforge mcp --root /path/to/your/films
 | `reelforge_audit_qa` | 凍結背景、三層字卡對比、音畫長度、結構 |
 | `reelforge_export_subtitles` | 從 `words.json` 匯出 `.srt` 與 `.ass` |
 | `reelforge_prepare_publish_pack` | 發布包與權利稽核，永遠是 dry run |
+| `reelforge_produce_bible` | 產出五件套製作聖經＋自訂 `--viral-corpus` 對標＋可執行 `brief.json`（永遠 HOLD） |
+| `reelforge_anti_slop` | 執行五大純 CPU 去 AI 味審美硬閘 |
 
 伺服器由客戶端自行啟動。Claude Desktop 讀 `claude_desktop_config.json`，Cursor 讀 `.cursor/mcp.json`：
 

@@ -1,13 +1,13 @@
 ---
 name: creator-visual-grammar
-description: Minimal CLI-first visual restraint and contrast honesty pointers for ReelForge.
+description: CLI-first visual restraint, Shotcraft continuous camera, anti-slop, and WCAG rules.
 ---
 
 # Visual grammar
 
 ```bash
-reelforge schema timeline && reelforge assemble timeline.json --out film.mp4
+reelforge shotcraft --list-recipes --json && reelforge anti-slop --video film.mp4 --json
 ```
 
-- Fix failing WCAG contrast via color or backing, never by weakening gates; reserve `behind_subject` for decorative display titles over verified mattes.
-- Cut transitions/effects without a narrative question; verify custom `.cube` LUT licenses and never label synthetic motion as filmed camera work.
+- Fix failing WCAG contrast via color or backing, never weaken gates; use `shotcraft` spring physics & One-Take continuous cameras instead of stiff slide decks.
+- Pass `anti-slop` (zero neon slop blobs, AI cliches, or badge clutter); verify custom LUT rights and never label synthetic motion as filmed camera work.

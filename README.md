@@ -22,7 +22,7 @@ The same clips and words, edited twice. On the left nobody checks, and three def
 Install `reelforge` directly from its tagged release on GitHub (requires `git`):
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.2.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.3.0"
 ```
 
 ReelForge v3.2.0 (formerly FrameCraft) uses the clean `reelforge` package and CLI name, automatically migrating historical `~/.framecraft` receipts/ledgers and honoring legacy `FRAMECRAFT_*` environment variables as fallback. `reelforge doctor` checks your environment, FFmpeg, face detector, and backends.
@@ -38,7 +38,7 @@ ReelForge checks structure: a moving first 2 seconds, rhythm, readable text, sou
 Needs Python 3.11+. FFmpeg comes from your system or from the `ffmpeg` extra; `ffprobe` is used when present and not required.
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.2.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.3.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```
@@ -394,6 +394,8 @@ reelforge mcp --root /path/to/your/films
 | `reelforge_audit_qa` | Frozen background, contrast of three layers, length of sound and picture, structure |
 | `reelforge_export_subtitles` | `.srt` and `.ass` from a `words.json` |
 | `reelforge_prepare_publish_pack` | Upload package and rights audit, always a dry run |
+| `reelforge_produce_bible` | Generate a 5-piece Production Bible + custom `--viral-corpus` audit + `brief.json` (always HOLD) |
+| `reelforge_anti_slop` | Run the 5-dimension pure-CPU anti-AI-slop aesthetic hard gate |
 
 The client starts the server itself. Claude Desktop reads this from `claude_desktop_config.json`, Cursor from `.cursor/mcp.json`:
 

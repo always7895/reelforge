@@ -42,6 +42,12 @@
   reelforge benchmark VIDEO.mp4 [--timeline T.json] 12-gate track alignment & face-card occlusion check (UNVERIFIED forecast)
   reelforge benchmark-style --style ID [--video V]  7-track viral style benchmarks & 6-axis >= 85 anti-toy visual excellence gate
   reelforge cloud-recipe --style ID --target colab|flow --out DIR  generate Colab Cycles GPU / ComfyUI & Flow 2K+Omni/Veo recipes
+  reelforge styles-matrix [--category C] [--compose E]  100-style composable cinema, papercraft, 3DGS & Shotcraft visual matrix
+  reelforge shotcraft [PLAN.json --out CLIP.mp4]    36 Shot Recipes, One-Take continuous camera & deterministic HTML-to-Video
+  reelforge blender-stage SPEC.json --out DIR       Blender-in-the-Loop + Blender MCP 4-mode bridge (BLACKMAN_HARRIS + PBR Neutral)
+  reelforge anti-slop --video FILM.mp4 [--strict]   5-dimension pure-CPU anti-AI-slop aesthetic hard gate
+  reelforge enhance-stage CLIP.mp4 --out DIR        SAM 3 (L2 gated) + Real-ESRGAN (L1) enhance/matte cloud & CPU fallback bridge
+  reelforge produce-bible --topic "T" --out DIR     5-piece Production Bible + custom --viral-corpus audit & autopilot brief.json
   reelforge calibrate --reports DIR --analytics A  fit channel structural targets from real exports (requires n >= 20)
   reelforge route [--kind video] [--no-local-gpu]  inspect engine routing and local GPU isolation lock
   reelforge screen IN.mp4 -o OUT.mp4               Tella-style audio-preserving screen composer (zoom, PiP, -14 LUFS)
@@ -85,7 +91,13 @@ TOOLS = {"fx": "backends.threejs_fx", "manim": "backends.manim_fx", "diffusers":
          "init": "profile", "harness": "harness", "styles": "styles",
          "novel2series": "planner.novel2series",
          "benchmark-style": "benchmark.visual_excellence",
-         "cloud-recipe": "backends.cloud_recipes"}
+         "cloud-recipe": "backends.cloud_recipes",
+         "styles-matrix": "styles_matrix",
+         "shotcraft": "motion.shotcraft",
+         "blender-stage": "backends.blender_stage",
+         "anti-slop": "qa.anti_slop",
+         "enhance-stage": "backends.enhance_stage",
+         "produce-bible": "planner.production_bible"}
 
 
 def main(argv=None) -> int:

@@ -191,7 +191,7 @@ def test_studio_sdk_styles_ideate_and_make_style(tmp_path):
 
 
 def test_mcp_six_tools_lock_and_plan_style(tmp_path):
-    assert len(MCP_TOOLS) == 6
+    assert len(MCP_TOOLS) == 8
     root = tmp_path / "mcp_root"
     root.mkdir()
     srv = McpServer(root)

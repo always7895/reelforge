@@ -226,6 +226,31 @@ def to_remotion_props(tl: Timeline, *, voice: Path | None = None, bed: Path | No
     return props, lost
 
 
+def to_remotion_props_v2(
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    duration_frames: int,
+    camera_keyframes: list[dict[str, float]],
+    shot_recipes: list[dict[str, Any]] | None = None,
+    spring_curves: dict[str, dict[str, Any]] | None = None,
+    composition_id: str = "ReelForgeShotcraft",
+) -> dict[str, Any]:
+    """Build pure-data Remotion v2 inputProps JSON (cameraKeyframes, springCurves, shotRecipes; zero runtime bundled)."""
+    return {
+        "schema": "reelforge.remotion.props.v2",
+        "compositionId": composition_id,
+        "width": int(width),
+        "height": int(height),
+        "fps": int(fps),
+        "durationInFrames": int(duration_frames),
+        "cameraKeyframes": list(camera_keyframes),
+        "springCurves": dict(spring_curves or {}),
+        "shotRecipes": list(shot_recipes or []),
+    }
+
+
 def write_web_exports(tl: Timeline, out_dir: Path, *, voice: Path | None = None, bed: Path | None = None, foley: Path | None = None) -> dict[str, Any]:
     """Write both opencut_project.json and remotion_props.json into out_dir."""
     out_dir = Path(out_dir)

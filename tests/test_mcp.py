@@ -14,7 +14,16 @@ from reelforge.mcp_server import TOOLS, Server
 from reelforge.media import run, tool
 from reelforge.sources.base import SOURCES
 
-NAMES = {"reelforge_doctor", "reelforge_plan_brief", "reelforge_assemble", "reelforge_audit_qa", "reelforge_export_subtitles", "reelforge_prepare_publish_pack"}
+NAMES = {
+    "reelforge_doctor",
+    "reelforge_plan_brief",
+    "reelforge_assemble",
+    "reelforge_audit_qa",
+    "reelforge_export_subtitles",
+    "reelforge_prepare_publish_pack",
+    "reelforge_produce_bible",
+    "reelforge_anti_slop",
+}
 
 
 @pytest.fixture
@@ -70,7 +79,7 @@ def test_handshake():
 
 def test_exactly_six_tools_and_none_can_publish(server):
     tools = ask(server, "tools/list")["result"]["tools"]
-    assert {t["name"] for t in tools} == NAMES and len(tools) == 6
+    assert {t["name"] for t in tools} == NAMES and len(tools) == 8
     for t in tools:
         assert t["inputSchema"]["type"] == "object" and t["inputSchema"]["additionalProperties"] is False and t["description"]
         assert not {"approve_publish", "submit", "force_republish", "confirm_rights", "dry_run", "token"} & set(t["inputSchema"].get("properties", {}))
@@ -172,7 +181,7 @@ def test_modern_discover_and_list_need_no_handshake(server):
     r = fits(modern(server, "tools/list"), "ListToolsResultResponse")["result"]
     assert r["resultType"] == "complete" and r["ttlMs"] > 0 and r["_meta"][MCP + "serverInfo"]["name"] == "reelforge"
     assert r["tools"] == modern(server, "tools/list")["result"]["tools"] == ask(server, "tools/list")["result"]["tools"]
-    assert {t["name"] for t in r["tools"]} == NAMES and len(r["tools"]) == 6
+    assert {t["name"] for t in r["tools"]} == NAMES and len(r["tools"]) == 8
 
 
 def test_modern_call_and_its_errors(server, tmp_path):

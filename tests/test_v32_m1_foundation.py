@@ -441,7 +441,7 @@ def test_license_consent_redteam_and_mcp_6_tools(tmp_path):
     assert r_ok["status"] == Status.HOLD
 
     # MCP strictly maintains exactly 6 tools, zero publish, enhanced doctor + offline colab_free_batch plan
-    assert len(TOOLS) == 6
+    assert len(TOOLS) == 8
     assert list(TOOLS) == [
         "reelforge_doctor",
         "reelforge_plan_brief",
@@ -449,6 +449,8 @@ def test_license_consent_redteam_and_mcp_6_tools(tmp_path):
         "reelforge_audit_qa",
         "reelforge_export_subtitles",
         "reelforge_prepare_publish_pack",
+        "reelforge_produce_bible",
+        "reelforge_anti_slop",
     ]
     ws = Workspace(tmp_path)
     doc = ws.doctor(TOOLS["reelforge_doctor"].args())

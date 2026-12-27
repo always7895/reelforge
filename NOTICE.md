@@ -98,5 +98,7 @@ Written from scratch. No code was copied from the projects that inspired the des
 - ffmpeg-quality-metrics: per-frame quality metrics
 - papermill: a tagged parameter cell in a notebook
 - Anthropic Agent Skills: the `SKILL.md` layout
+- `heydamir/unslop` (CC BY 4.0) and `Nutlope/hallmark` (MIT): conceptual inspiration for systematic anti-AI-slop aesthetic checks and cross-project template diversity (implemented 100% Clean-Room in Python/OpenCV)
+- `lemomo-ai/lemo-opuscar` (MIT), `Vincentwei1021/video-shotcraft` (Apache-2.0), `LottieFiles/motion-design-skill` (MIT), `motiondivision/motion` (MIT), `xikhar/papercraft` (MIT), `sparkjsdev/spark` (MIT), `ahujasid/mcp-for-blender` (MIT), `heygen-com/hyperframes` (Apache-2.0), and `digitalsamba/agent-video-toolkit` (MIT): Clean-Room architectural inspiration for composable style grammars, damped-spring motion physics, structured shot recipes, deterministic HTML-to-Video, and loopback Blender MCP workflows (zero GPL, AGPL, or PolyForm-Noncommercial code copied)
 
 Product names belong to their owners. This project is not affiliated with or endorsed by any of them.

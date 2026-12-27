@@ -1,0 +1,40 @@
+{
+  "1": {
+    "class_type": "VHS_LoadVideo",
+    "inputs": {
+      "video": "__INPUT_CLIP__",
+      "force_rate": 24,
+      "frame_load_cap": 0
+    }
+  },
+  "2": {
+    "class_type": "UpscaleModelLoader",
+    "inputs": {
+      "model_name": "RealESRGAN_x2plus.pth"
+    }
+  },
+  "3": {
+    "class_type": "ImageUpscaleWithModel",
+    "inputs": {
+      "upscale_model": ["2", 0],
+      "image": ["1", 0]
+    }
+  },
+  "4": {
+    "class_type": "TextPromptedMatteSegmenter",
+    "inputs": {
+      "model_hint": "__MATTE_BACKEND_L1_SAM2_BIREFNET_OR_L2_SAM3__",
+      "text_prompt": "__MATTE_PROMPT__",
+      "images": ["3", 0]
+    }
+  },
+  "5": {
+    "class_type": "VHS_VideoCombine",
+    "inputs": {
+      "images": ["3", 0],
+      "frame_rate": 24,
+      "format": "video/h264-mp4",
+      "filename_prefix": "reelforge_enhanced_hold"
+    }
+  }
+}

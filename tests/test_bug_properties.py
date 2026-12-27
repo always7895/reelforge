@@ -954,11 +954,11 @@ def test_prop_36_comfy_once_only_request_hash_and_row_isolation(tmp_path):
 def test_prop_37_mcp_dual_protocol_six_tools_and_openworld_false(tmp_path):
     from reelforge.mcp_server import BAD_VERSION, META, MODERN, PROTOCOLS, TOOLS, Server
 
-    assert len(TOOLS) == 6
+    assert len(TOOLS) == 8
     srv = Server(tmp_path)
     srv.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": PROTOCOLS[0]}})
     listed = srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]
-    assert len(listed) == 6
+    assert len(listed) == 8
     for t in listed:
         assert t["annotations"]["openWorldHint"] is False
 
@@ -975,7 +975,7 @@ def test_prop_37_mcp_dual_protocol_six_tools_and_openworld_false(tmp_path):
         res_m = Server(tmp_path).handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": meta}})
         assert res_m is not None
         if ver in MODERN:
-            assert "result" in res_m and len(res_m["result"]["tools"]) == 6
+            assert "result" in res_m and len(res_m["result"]["tools"]) == 8
         else:
             assert "error" in res_m and res_m["error"]["code"] == BAD_VERSION
 

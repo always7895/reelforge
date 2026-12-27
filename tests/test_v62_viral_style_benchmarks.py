@@ -141,7 +141,7 @@ def _make_high_craft_video(path: Path, fps: int = 12) -> Path:
 
 # ==================== 1. Version & 7-Track 30-Reference Viral Benchmark Registry ====================
 def test_version_and_7_track_30_reference_registry():
-    assert reelforge.__version__ == "6.2.0"
+    assert reelforge.__version__ == "6.3.0"
     benches = list_style_benchmarks()
     expected_ids = {
         "luxury_editorial",

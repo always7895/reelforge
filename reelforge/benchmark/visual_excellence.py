@@ -792,6 +792,8 @@ def evaluate_visual_excellence(
     style_id: str,
     *,
     metadata: dict[str, Any] | None = None,
+    with_anti_slop: bool = False,
+    texts: Sequence[str] = (),
 ) -> ExcellenceReport:
     """Run the 6-axis 0-100 visual excellence gate against a same-track style benchmark."""
     bench = get_style_benchmark(style_id)
@@ -828,8 +830,32 @@ def evaluate_visual_excellence(
 
     axes = (a1, a2, a3, a4, a5, a6)
     overall = sum(a.score * a.weight for a in axes)
-    hard_defects = tuple(d for a in axes for d in a.defects)
+    hard_list = [d for a in axes for d in a.defects]
     all_fixes = list(f1 + f2 + f3 + f4 + f5 + f6)
+
+    if with_anti_slop:
+        from reelforge.qa.anti_slop import audit_anti_slop
+
+        slop_rep = audit_anti_slop(images=body_frames, texts=texts, style_id=bench.style_id)
+        if slop_rep.hard_defects or slop_rep.verdict == "FAIL_AI_SLOP":
+            if slop_rep.hard_defects:
+                hard_list.extend(slop_rep.hard_defects)
+                all_fixes.extend(
+                    {"axis": "anti_slop", "defect": fx["defect"], "current": f"anti_slop={slop_rep.score:.1f}", "target": ">=80.0", "action": fx["action"]}
+                    for fx in slop_rep.fixes
+                )
+            else:
+                hard_list.append("AI_SLOP_SCORE_BELOW_80")
+                all_fixes.append({
+                    "axis": "anti_slop",
+                    "defect": "AI_SLOP_SCORE_BELOW_80",
+                    "current": f"anti_slop={slop_rep.score:.1f}, warnings={list(slop_rep.warnings)}",
+                    "target": ">=80.0",
+                    "action": "Remove ALL-CAPS shouting, emoji clutter, or repetitive template phrasing flagged by anti-slop audit.",
+                })
+            overall = min(overall, slop_rep.score)
+
+    hard_defects = tuple(hard_list)
 
     # If score < 85 without a single catastrophic defect, emit explicit improvement actions for every axis < 85
     if overall < bench.thresholds.min_excellence_score and not all_fixes:
@@ -877,6 +903,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--video", type=Path, default=None, help="path to video file to score on the 6-axis excellence gate")
     ap.add_argument("--images", type=Path, default=None, help="path to image file or directory of frames to score")
     ap.add_argument("--metadata", type=Path, default=None, help="optional JSON metadata with text_free_ratio / wcag_contrast")
+    ap.add_argument("--with-anti-slop", action="store_true", help="also run 5-dimension anti-AI-slop aesthetic hard gate")
+    ap.add_argument("--text", action="append", default=[], help="with --with-anti-slop: optional copy text to audit")
     ap.add_argument("--json", action="store_true", dest="as_json", help="emit compact JSON output")
     args = ap.parse_args(argv)
 
@@ -915,7 +943,13 @@ def main(argv: list[str] | None = None) -> int:
         meta = json.loads(args.metadata.read_text(encoding="utf-8")) if args.metadata else None
         target = args.video if args.video is not None else args.images
         assert target is not None
-        report = evaluate_visual_excellence(target, args.style, metadata=meta)
+        report = evaluate_visual_excellence(
+            target,
+            args.style,
+            metadata=meta,
+            with_anti_slop=args.with_anti_slop,
+            texts=args.text,
+        )
         out = report.to_dict()
         if args.as_json:
             print(json.dumps(out, ensure_ascii=False, indent=2))
