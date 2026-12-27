@@ -29,8 +29,46 @@ from reelforge.backends.registry import local_gpu_disabled
 BlenderMode = Literal["dry_run_bundle", "colab_gpu", "local_cpu", "blender_mcp"]
 BlenderStagePipeline = Literal["product_cinema", "cinematic_city", "spatial_room", "character_turnaround", "custom_glb"]
 
-_BANNED_IMPORTS = frozenset({"subprocess", "socket", "urllib", "http", "ftplib", "requests", "httpx", "shutil", "ctypes"})
-_BANNED_CALLS = frozenset({"eval", "exec", "compile", "__import__", "system", "popen", "Popen", "check_output", "check_call"})
+_ALLOWED_IMPORTS = frozenset({
+    "__future__",
+    "argparse",
+    "bmesh",
+    "bpy",
+    "colorsys",
+    "itertools",
+    "json",
+    "math",
+    "mathutils",
+    "pathlib",
+    "random",
+    "sys",
+})
+_BANNED_CALLS = frozenset({
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "open",
+    "system",
+    "popen",
+    "Popen",
+    "check_output",
+    "check_call",
+    "remove",
+    "unlink",
+    "rmdir",
+    "rmtree",
+    "read_text",
+    "read_bytes",
+    "write_text",
+    "write_bytes",
+})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -75,12 +113,12 @@ def validate_blender_script_ast(source: str) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root_mod = alias.name.split(".", 1)[0]
-                if root_mod in _BANNED_IMPORTS:
-                    violations.append(f"BANNED_IMPORT: {alias.name}")
+                if root_mod not in _ALLOWED_IMPORTS:
+                    violations.append(f"DISALLOWED_IMPORT: {alias.name}")
         elif isinstance(node, ast.ImportFrom):
             root_mod = (node.module or "").split(".", 1)[0]
-            if root_mod in _BANNED_IMPORTS:
-                violations.append(f"BANNED_IMPORT_FROM: {node.module}")
+            if root_mod not in _ALLOWED_IMPORTS:
+                violations.append(f"DISALLOWED_IMPORT_FROM: {node.module}")
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Name) and fn.id in _BANNED_CALLS:
@@ -164,7 +202,25 @@ def _configure_render(sc: bpy.types.Scene, out_path: str) -> None:
         if CONFIG.get("force_cpu", False):
             sc.cycles.device = "CPU"
         else:
-            sc.cycles.device = "GPU"
+            enabled_gpu = False
+            try:
+                prefs = bpy.context.preferences.addons["cycles"].preferences
+                for backend in ("OPTIX", "CUDA"):
+                    try:
+                        prefs.compute_device_type = backend
+                        prefs.get_devices()
+                        if any(d.type != "CPU" for d in prefs.devices):
+                            for d in prefs.devices:
+                                d.use = (d.type != "CPU")
+                            sc.cycles.device = "GPU"
+                            enabled_gpu = True
+                            break
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            if not enabled_gpu:
+                sc.cycles.device = "CPU"
 
 
 def _add_area_light(name: str, loc: tuple[float, float, float], energy: float, size: float, color: tuple[float, float, float]):
@@ -266,7 +322,8 @@ def compile_blender_stage(spec: BlenderStageSpec, out_dir: Path) -> dict[str, An
     """Compile AST-verified scene.py, job.json, and stage_manifest.json (strictly HOLD)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    force_cpu = (spec.mode == "local_cpu") or local_gpu_disabled()
+    # Remote colab_gpu always targets remote Cycles GPU (OPTIX/CUDA); local modes honor local GPU isolation lock
+    force_cpu = (spec.mode == "local_cpu") or (spec.mode != "colab_gpu" and local_gpu_disabled())
     scene_src = _build_stage_script(spec, force_cpu=force_cpu)
     scene_bytes = scene_src.encode("utf-8")
     scene_path = out / "scene.py"

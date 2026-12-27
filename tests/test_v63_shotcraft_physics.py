@@ -104,3 +104,18 @@ def test_shotcraft_36_recipes_onetake_html_determinism_and_cpu_render(tmp_path: 
     assert cli.main(["shotcraft", "--list-recipes", "--json"]) == 0
     cli_recs = json.loads(capsys.readouterr().out)
     assert cli_recs["total_recipes"] == 36
+
+    # Regression: short 4-frame beats @ 24fps must converge cleanly to target with zero seam jump
+    short_nodes = [
+        CameraNode(id="s1", x=0.0, y=0.0, zoom=1.0, duration_frames=4),
+        CameraNode(id="s2", x=400.0, y=-120.0, zoom=1.3, duration_frames=4),
+        CameraNode(id="s3", x=100.0, y=50.0, zoom=1.0, duration_frames=4),
+    ]
+    short_cam = compile_onetake_camera(short_nodes, fps=24)
+    assert len(short_cam) == 12
+    assert abs(short_cam[7]["x"] - 400.0) < 1e-3
+    assert abs(short_cam[8]["x"] - short_cam[7]["x"]) < 1e-3
+
+    # Regression: explicit html_playwright honestly reports cpu_canvas_fallback + fallback_reason
+    fb_res = render_shotcraft(plan_path, tmp_path / "fb.mp4", renderer="html_playwright")
+    assert fb_res["renderer"] == "cpu_canvas_fallback" and fb_res["fallback_reason"]

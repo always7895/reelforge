@@ -76,6 +76,8 @@ def test_enhance_stage_cpu_fallback_conserves_exact_frames_and_cli(tmp_path: Pat
     up_mp4 = Path(res["upscale"]["output"])
     matte_mp4 = Path(res["matte"]["matte_video"])
     assert up_mp4.is_file() and matte_mp4.is_file() and (out_dir / "src.matte.json").is_file()
+    sidecar = json.loads((out_dir / "src.matte.json").read_text(encoding="utf-8"))
+    assert sidecar["backend"] == "cpu_otsu_fallback" and sidecar["requested_backend"] == "sam2_birefnet"
     info = probe(up_mp4)
     assert (info["width"], info["height"], info["frames"]) == (320, 480, 10)
     assert probe(matte_mp4)["frames"] == 10

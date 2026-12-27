@@ -160,40 +160,47 @@ def produce_bible(
     beat_defs = [
         (
             "S01", "Act 1: Sensory Hook", "macro_impact", "direct physical fluid or light motion at t=0.05s", "cut", "canvas2d",
-            f"{clean_topic} macro impact frame with crisp specular droplets and directional key light",
+            f"Macro liquid splash with crisp specular droplets and directional key light for {clean_topic}",
             "gravity and surface tension drive immediate opening splash", True,
         ),
         (
             "S02", "Act 1: Contrast Escalation", "environment_wide", "relatable real-world context contrast in natural daylight", "whip", "canvas2d",
-            f"{clean_topic} clean sunlit architectural desk environment with natural shadows",
+            f"Sunlit architectural desk environment with natural shadows framing {clean_topic}",
             "camera glides smoothly across tabletop depth", False,
         ),
         (
             "S03", "Act 2: Tactile Craft Proof", "pov_tactile", "close-up physical interaction proving real texture and detail", "luma_wipe", "canvas2d",
-            f"{clean_topic} tactile close-up showing crisp surface geometry and refraction",
+            f"Tactile glass vessel close-up showing crisp surface geometry and refraction for {clean_topic}",
             "hand motion triggers crisp physical contact", True,
         ),
         (
             "S04", "Act 2: Reaction & Breathing", "human_lifestyle", "unhurried natural reaction shot with generous negative space", "cut", "canvas2d",
-            f"{clean_topic} calm sunlit lifestyle framing with generous breathing headroom",
+            f"Calm sunlit lifestyle portrait with generous breathing headroom inspired by {clean_topic}",
             "natural gentle camera drift and light flare", False,
         ),
         (
             "S05", "Act 3: Hero 3D Reveal", "blender_hero_3d", "dark studio 3D reveal anchored by Khronos PBR Neutral lighting", "dip_dark", "blender_stage",
-            f"{clean_topic} obsidian pedestal studio rim lighting with crisp specular edge",
+            f"Obsidian studio pedestal with sculpted rim lighting revealing {clean_topic}",
             "precision orbital camera push on hero silhouette", False,
         ),
         (
             "S06", "Act 3: Resolve & Loop", "brand_resolve", "clean brand signature hold looping seamlessly to frame 0", "match_zoom", "canvas2d",
-            f"{clean_topic} minimal hero silhouette centered in clean breathing vignette",
+            f"Minimalist silhouette centerpiece in clean breathing vignette closing {clean_topic}",
             "subtle orbital settle aligned with opening frame", True,
         ),
     ]
 
-    # Distribute durations non-uniformly so rhythm CV >= 0.18 (anti-mechanical pacing)
-    weights = [0.13, 0.17, 0.18, 0.19, 0.15, 0.18]
+    # Distribute durations non-uniformly so rhythm CV >= 0.25 (zero METRONOME_PACING) while keeping S05 3D <= 30%
+    weights = [0.10, 0.15, 0.24, 0.13, 0.14, 0.24]
     raw_durs = [round(total_s * wt, 2) for wt in weights]
     raw_durs[-1] = round(total_s - sum(raw_durs[:-1]), 2)
+    enter_map = {
+        "cut": "cut",
+        "whip": "whip_zoom",
+        "luma_wipe": "spotlight_focus",
+        "dip_dark": "dip",
+        "match_zoom": "punch",
+    }
 
     shots_sb: list[dict[str, Any]] = []
     cursor_f = 0
@@ -362,7 +369,7 @@ def produce_bible(
                 "cause": hook_a["cause"],
                 "card": hook_a["card"],
                 "card_style": "clean_shadow" if silent_luxury else "edge_band",
-                "enter": "cut",
+                "enter": enter_map.get(hook_a["transition_in"], "cut"),
                 "camera": "moving",
                 "params": {"mode": "flat_infographic"},
             }
@@ -377,7 +384,7 @@ def produce_bible(
                 "cause": s["cause"],
                 "card": s["card"],
                 "card_style": "clean_shadow" if silent_luxury else "edge_band",
-                "enter": "cut",
+                "enter": enter_map.get(s["transition_in"], "cut"),
                 "camera": "moving",
                 "params": {"mode": "flat_infographic"},
             }

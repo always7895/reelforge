@@ -136,6 +136,8 @@ def _emit_cpu_matte_sidecar(clip: Path, out_dir: Path, prompt: str, backend: str
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         vw = cv2.VideoWriter(str(matte_mp4), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        if not vw.isOpened():
+            raise RuntimeError(f"cannot open VideoWriter for {matte_mp4}")
         n_frames = 0
         try:
             while True:
@@ -152,7 +154,8 @@ def _emit_cpu_matte_sidecar(clip: Path, out_dir: Path, prompt: str, backend: str
         cap.release()
     sidecar = {
         "schema": "reelforge.matte.v1",
-        "backend": backend,
+        "backend": "cpu_otsu_fallback",
+        "requested_backend": backend,
         "text_prompt": prompt,
         "matte_video": str(matte_mp4),
         "frames": n_frames,

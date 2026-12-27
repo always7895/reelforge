@@ -146,8 +146,9 @@ def compile_onetake_camera(nodes: Sequence[CameraNode], *, fps: int = 24) -> lis
         prev = nodes[idx - 1] if idx > 0 else node
         cfg = MOTION_ARCHETYPES[node.archetype]
         n_f = int(node.duration_frames)
-        # Normalize spring end value over the transition window so every beat arrives smoothly at exact target
-        trans_s = max(0.25, (n_f * 0.72) / fps_f)
+        # Clamp transition duration to beat frame span so every beat (even duration_frames=4) arrives smoothly at w==1.0
+        max_span_s = max(1e-3, (n_f - 1) / fps_f)
+        trans_s = min(max_span_s, max(0.25, (n_f * 0.72) / fps_f))
         end_val = max(1e-6, spring_eval(trans_s, cfg))
 
         for local_f in range(n_f):
@@ -378,8 +379,13 @@ def render_shotcraft(
     out.parent.mkdir(parents=True, exist_ok=True)
     html_info = build_shotcraft_html(plan, out.with_suffix(".shotcraft.html"))
 
-    # Use deterministic CPU renderer by default or when Playwright is not requested/installed
-    chosen = "cpu_canvas" if renderer in ("auto", "cpu_canvas") else "cpu_canvas"
+    # Honest renderer selection: report fallback explicitly when html_playwright is requested offline
+    fallback_reason = ""
+    if renderer == "html_playwright":
+        chosen = "cpu_canvas_fallback"
+        fallback_reason = "Playwright headless Chromium is unavailable in offline CPU mode; emitted deterministic HTML and rendered cpu_canvas_fallback."
+    else:
+        chosen = "cpu_canvas"
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     vw = cv2.VideoWriter(str(out), fourcc, float(fps), (width, height))
     if not vw.isOpened():
@@ -424,6 +430,7 @@ def render_shotcraft(
     return {
         "status": "HOLD",
         "renderer": chosen,
+        "fallback_reason": fallback_reason,
         "video": str(out),
         "html": html_info["html"],
         "width": width,

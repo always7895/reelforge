@@ -60,9 +60,15 @@ def test_produce_bible_5piece_custom_corpus_lint_and_autopilot_draft(tmp_path: P
     assert bstage["stage_spec"]["render_policy"]["filter_width"] == 1.0
     assert bstage["stage_spec"]["render_policy"]["view_transform"] == "Khronos PBR Neutral"
 
-    # Generated brief passes lint_brief() and runs offline in `reelforge autopilot --bible-dir ... --draft`
+    # Generated brief passes lint_brief(), rhythm gate (zero METRONOME_PACING, varied enter), and autopilot --draft
     lb = lint_brief(bible_dir / "brief.json")
     assert lb["verdict"] == "PASS", lb
+    assert cli.main(["rhythm", "--brief", str(bible_dir / "brief.json")]) == 0
+    rhy = json.loads(capsys.readouterr().out)
+    assert rhy["verdict"] == "PASS" and not any("METRONOME_PACING" in w for w in rhy.get("warnings", [])), rhy
+    assert rhy["rhythm_cv"] >= 0.18
+    brief_loaded = json.loads((bible_dir / "brief.json").read_text(encoding="utf-8"))
+    assert len({s["enter"] for s in brief_loaded["shots"]}) >= 3
 
     film_out = tmp_path / "autopilot_draft"
     rc = cli.main(["autopilot", "--bible-dir", str(bible_dir), "--out", str(film_out), "--draft"])

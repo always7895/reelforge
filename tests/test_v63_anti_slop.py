@@ -93,6 +93,19 @@ def test_anti_slop_catches_neon_gradient_cliche_emoji_and_passes_clean_craft(tmp
     assert rep_bench_slop.verdict == "FAIL_TOY_QUALITY"
     assert "AI_SLOP_COPY_CLICHE_OR_EMOJI" in rep_bench_slop.hard_defects
 
+    # Regression: score-only FAIL_AI_SLOP (e.g. 10 ALL-CAPS shouting lines with hard_defects==()) must ALSO block PASS_EXCELLENCE
+    caps_lines = [f"BUY THIS AMAZING PRODUCT LINE {i:02d} NOW" for i in range(10)]
+    rep_caps_slop = audit_anti_slop(images=clean_frames, texts=caps_lines)
+    assert rep_caps_slop.verdict == "FAIL_AI_SLOP" and rep_caps_slop.hard_defects == ()
+    rep_bench_caps = evaluate_visual_excellence(
+        clean_frames,
+        "luxury_editorial",
+        with_anti_slop=True,
+        texts=caps_lines,
+    )
+    assert rep_bench_caps.verdict == "FAIL_TOY_QUALITY"
+    assert "AI_SLOP_SCORE_BELOW_80" in rep_bench_caps.hard_defects
+
     # CLI check
     assert cli.main(["anti-slop", "--text", "In today's fast-paced world 🚀🔥✨", "--json"]) == 2
     cli_bad = json.loads(capsys.readouterr().out)

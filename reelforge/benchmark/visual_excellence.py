@@ -837,12 +837,22 @@ def evaluate_visual_excellence(
         from reelforge.qa.anti_slop import audit_anti_slop
 
         slop_rep = audit_anti_slop(images=body_frames, texts=texts, style_id=bench.style_id)
-        if slop_rep.hard_defects:
-            hard_list.extend(slop_rep.hard_defects)
-            all_fixes.extend(
-                {"axis": "anti_slop", "defect": fx["defect"], "current": f"anti_slop={slop_rep.score:.1f}", "target": ">=80.0", "action": fx["action"]}
-                for fx in slop_rep.fixes
-            )
+        if slop_rep.hard_defects or slop_rep.verdict == "FAIL_AI_SLOP":
+            if slop_rep.hard_defects:
+                hard_list.extend(slop_rep.hard_defects)
+                all_fixes.extend(
+                    {"axis": "anti_slop", "defect": fx["defect"], "current": f"anti_slop={slop_rep.score:.1f}", "target": ">=80.0", "action": fx["action"]}
+                    for fx in slop_rep.fixes
+                )
+            else:
+                hard_list.append("AI_SLOP_SCORE_BELOW_80")
+                all_fixes.append({
+                    "axis": "anti_slop",
+                    "defect": "AI_SLOP_SCORE_BELOW_80",
+                    "current": f"anti_slop={slop_rep.score:.1f}, warnings={list(slop_rep.warnings)}",
+                    "target": ">=80.0",
+                    "action": "Remove ALL-CAPS shouting, emoji clutter, or repetitive template phrasing flagged by anti-slop audit.",
+                })
             overall = min(overall, slop_rep.score)
 
     hard_defects = tuple(hard_list)
