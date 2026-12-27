@@ -1,14 +1,13 @@
 ---
 name: universal-style-mastery
-description: Route any creative intent across all 22 StylePacks, pure-CPU 3D/pixel/Live2D backends, headless Blender compilers, and silent editorial typography.
+description: Route 22 StylePacks, same-track benchmarks, Colab GPU/Flow recipes, CPU engines, and editorial VF typography.
 ---
 
 # Universal style mastery
 
 ```bash
-reelforge styles --json && reelforge schema timeline
+reelforge styles --json && reelforge benchmark-style --list && reelforge cloud-recipe --style luxury_editorial --target flow --out out/flow
 ```
 
-- Route intent with `reelforge.styles.route_style(intent)` across 22 canonical styles (`hi_bit_pixel`, `live2d_vtuber`, `product_cinema_3d`, `spatial_scan_3d`, `procedural_mocap`, plus 17 core styles).
-- Pick pure-CPU native engines before cloud GPU: `mini3d` for 3D product/city/hi-bit pixel renders, `puppet2d` for 2.5D Live2D breathing/blink/RMS lip-sync & 8-direction sprites, `blender_skills` for AST-verified headless `bpy` pipelines.
-- For silent luxury product ads, omit synthetic TTS, hold >50% text-free frames, lock Variable Fonts at SemiBold weight (`font_weight=620`), use `editorial_clean` soft shadow, and set `strip_trailing_punct=True`.
+- Benchmark >= 3 same-track references first; send heavy cinema/anime/FOOH/HD-2D visuals to Flow + Colab GPU (`cloud-recipe`) and keep `mini3d`/`puppet2d` for deterministic CPU motion.
+- Enforce `benchmark-style` >= 85 (`PASS_EXCELLENCE`). For silent luxury ads: omit TTS, hold >50% text-free frames, lock VF `font_weight=620`, set `strip_trailing_punct=True`.

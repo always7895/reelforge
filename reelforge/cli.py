@@ -40,6 +40,8 @@
   reelforge ideate --topic "T" --out DIR           4-role creative studio (short/long, 6 tracks, A/B hooks, prompt packs)
   reelforge analyze-ref VIDEO.mp4                  local-only numeric reference structure blueprint (zero crawling/copying)
   reelforge benchmark VIDEO.mp4 [--timeline T.json] 12-gate track alignment & face-card occlusion check (UNVERIFIED forecast)
+  reelforge benchmark-style --style ID [--video V]  7-track viral style benchmarks & 6-axis >= 85 anti-toy visual excellence gate
+  reelforge cloud-recipe --style ID --target colab|flow --out DIR  generate Colab Cycles GPU / ComfyUI & Flow 2K+Omni/Veo recipes
   reelforge calibrate --reports DIR --analytics A  fit channel structural targets from real exports (requires n >= 20)
   reelforge route [--kind video] [--no-local-gpu]  inspect engine routing and local GPU isolation lock
   reelforge screen IN.mp4 -o OUT.mp4               Tella-style audio-preserving screen composer (zoom, PiP, -14 LUFS)
@@ -81,7 +83,9 @@ TOOLS = {"fx": "backends.threejs_fx", "manim": "backends.manim_fx", "diffusers":
          "screen": "post.screen_composer", "localize": "audio.localize",
          "lip-sync": "qa.lip_sync_gate", "broll": "post.broll",
          "init": "profile", "harness": "harness", "styles": "styles",
-         "novel2series": "planner.novel2series"}
+         "novel2series": "planner.novel2series",
+         "benchmark-style": "benchmark.visual_excellence",
+         "cloud-recipe": "backends.cloud_recipes"}
 
 
 def main(argv=None) -> int:

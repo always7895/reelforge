@@ -2,6 +2,13 @@
 
 ## 繁體中文
 
+### v6.2.0
+
+- **同賽道 × 多畫風破億爆款對標註冊表（`reelforge/benchmark/style_benchmarks.py`）**：內建 **7 大主流視覺賽道**（`luxury_editorial`、`hyper_asmr_bev_food`、`product_cinema_fooh`、`anime_cinematic_cm`、`hd2d_pixel_diorama`、`kinetic_explainer`、`silent_hook_twist`）與 **30 則**公開查核爆款檔案（純開源零私密品牌），每組皆定義可量化硬門檻（`first_motion_s`、`asl_range_s`、`min_distinct_transitions`、`max_repeat_shot_ratio`、`min_dynamic_range_luma`、`min_micro_contrast`、`min_text_free_ratio`、`min_wcag_contrast`）與攝影／光影／色彩／音訊配置。
+- **「反自娛自樂」六軸極致視覺評分閘門（`reelforge/benchmark/visual_excellence.py`, `reelforge benchmark-style`）**：對任意影片或圖像集進行 6 軸 0–100 客觀評分（動態範圍與高光滾降、微對比銳利度與抗降噪塗抹 `SOFT_BLUR_DETAIL`、鏡頭多樣性與反重複、節奏與轉場變化、排版留白美學、首幀衝擊與音畫同步），硬性及格線 **>= 85 分**（`PASS_EXCELLENCE`）；低於 85 分或觸發灰矇／偏糊／重複灌水／廉價框字等缺陷一律判 **`FAIL_TOY_QUALITY`** 並輸出逐項可執行修正參數。
+- **Flow ＋ Colab 雲端極致實作橋接器（`reelforge/backends/cloud_recipes.py`, `reelforge cloud-recipe`）**：一鍵依賽道對標參數產出純開源、AST 驗證之 **Colab Blender 4.x Cycles GPU 腳本（預設 `filter_width=1.0` Blackman-Harris、`samples>=128` 與克制 `--sharpen` 銳化後處理）＋ComfyUI/Diffusers Notebook**，或 **Flow 2K Keyframe ＋ Omni/Veo 鏡頭單（JSON＋Markdown）**，全程維持 `HOLD`（`approve_spend: false`）。
+- **第 5 份精簡 Skill 與核心操作手冊升級（`reelforge/_skills/`）**：新增 `viral-style-benchmark/SKILL.md` 並強化 `universal-style-mastery/SKILL.md` 與 `hook-lab/SKILL.md`（5 份總計仍嚴守 `<= 3,200 B` 精簡上限），明訂先對標 `>= 3` 同賽道爆款、重視覺優先調度 Flow ＋ Colab GPU、完片必過 `visual_excellence >= 85`。
+
 ### v6.1.0
 
 - **22 套 StylePack 與智慧意圖路由（`reelforge/styles.py`）**：由 17 套擴充至 **22 套** StylePack（新增 `hi_bit_pixel`、`live2d_vtuber`、`product_cinema_3d`、`spatial_scan_3d`、`procedural_mocap`）與 14 組別名，並新增 `route_style(intent)` 中英創意意圖路由。
@@ -292,6 +299,13 @@
 - 五組 Skills、單一指令入口 `framecraft`、涵蓋壓縮包的隱私掃描。
 
 ## English
+
+### v6.2.0
+
+- **Same-Track x Multi-Style Viral Benchmark Registry (`reelforge/benchmark/style_benchmarks.py`)**: Added **7 mainstream visual tracks** (`luxury_editorial`, `hyper_asmr_bev_food`, `product_cinema_fooh`, `anime_cinematic_cm`, `hd2d_pixel_diorama`, `kinetic_explainer`, `silent_hook_twist`) backed by **30 publicly verified references** (100% open-source, zero private brand names) and quantifiable thresholds (`first_motion_s`, `asl_range_s`, `min_distinct_transitions`, `max_repeat_shot_ratio`, `min_dynamic_range_luma`, `min_micro_contrast`, `min_text_free_ratio`, `min_wcag_contrast`).
+- **Anti-Toy-Quality 6-Axis Visual Excellence Gate (`reelforge/benchmark/visual_excellence.py`, `reelforge benchmark-style`)**: Objective 0-100 scoring across dynamic range & highlight rolloff, micro-contrast sharpness & anti-denoiser-smear acuity (`SOFT_BLUR_DETAIL`), shot diversity & anti-repetition, pacing & transition variety, typography breathing space, and opening impact / A-V sync with a hard **`>= 85` pass threshold** (`PASS_EXCELLENCE`); scores below 85 or flat/soft-blur/repetitive/cluttered renders fail with **`FAIL_TOY_QUALITY`** and actionable per-axis fixes.
+- **Flow + Colab Cloud High-Craft Recipe Bridge (`reelforge/backends/cloud_recipes.py`, `reelforge cloud-recipe`)**: Generates AST-verified **Blender 4.x Cycles GPU (`filter_width=1.0` Blackman-Harris, `samples>=128`, restrained `--sharpen` compositor pass) + ComfyUI/Diffusers Colab notebooks** (`--target colab`) and benchmark-aligned **Flow 2K Keyframe + Omni/Veo shot sheets** (`--target flow`, JSON + Markdown), strictly locked to `HOLD` (`approve_spend: false`) with zero hardcoded secrets or personal paths.
+- **5th Bundled Skill & Playbook Upgrades (`reelforge/_skills/`)**: Added `viral-style-benchmark/SKILL.md` and upgraded `universal-style-mastery/SKILL.md` and `hook-lab/SKILL.md` while keeping all 5 skills within the `<= 3,200 B` prose hygiene budget.
 
 ### v6.1.0
 
