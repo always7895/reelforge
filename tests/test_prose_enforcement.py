@@ -21,7 +21,7 @@ def test_skills_and_security_prose_hygiene():
     res = lint_docs_and_skills(ROOT, max_skill_bytes=3200, max_skill_lines=40)
     assert res["verdict"] == "PASS", res
     assert res["total_skill_bytes"] <= 3200
-    assert len(res["skill_bytes"]) == 4
+    assert len(res["skill_bytes"]) == 5
     assert all(n <= 40 for n in res["skill_lines"].values())
 
 

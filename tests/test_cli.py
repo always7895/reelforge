@@ -101,7 +101,7 @@ def test_skills_install_copies_everything_and_overwrites_nothing(tmp_path, capsy
 
 
 def test_docs_are_bilingual_and_links_resolve():
-    assert len(list(skills.SKILLS.glob("*/SKILL.md"))) == 4
+    assert len(list(skills.SKILLS.glob("*/SKILL.md"))) == 5
     for name in ("README.md", "README.zh-TW.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
                  "docs/SKILLS_SHOWCASE.md", "docs/COMPARISON.md", "docs/TESTED.md", "docs/PLUGINS.md"):
         text = (ROOT / name).read_text(encoding="utf-8")

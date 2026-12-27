@@ -22,7 +22,7 @@ The same clips and words, edited twice. On the left nobody checks, and three def
 Install `reelforge` directly from its tagged release on GitHub (requires `git`):
 
 ```bash
-pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.1.0"
+pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v6.2.0"
 ```
 
 ReelForge v3.2.0 (formerly FrameCraft) uses the clean `reelforge` package and CLI name, automatically migrating historical `~/.framecraft` receipts/ledgers and honoring legacy `FRAMECRAFT_*` environment variables as fallback. `reelforge doctor` checks your environment, FFmpeg, face detector, and backends.
@@ -38,7 +38,7 @@ ReelForge checks structure: a moving first 2 seconds, rhythm, readable text, sou
 Needs Python 3.11+. FFmpeg comes from your system or from the `ffmpeg` extra; `ffprobe` is used when present and not required.
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.1.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v6.2.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```
@@ -123,7 +123,8 @@ reelforge publish --video film.mp4 --platforms all --meta examples/publish_meta.
 | [cloud-video-production](reelforge/_skills/cloud-video-production/SKILL.md) | Brief to upload package, choosing a backend, audio realism, assembly |
 | [hook-lab](reelforge/_skills/hook-lab/SKILL.md) | Designing hooks, one-change variants, anti-repetition rhythm checks |
 | [creator-visual-grammar](reelforge/_skills/creator-visual-grammar/SKILL.md) | Caption styles, transitions, colour, split screen, deterministic FX |
-| [universal-style-mastery](reelforge/_skills/universal-style-mastery/SKILL.md) | 22-StylePack routing (`route_style`), pure-CPU `mini3d` / `puppet2d`, Blender `bpy` compiler, `editorial_clean` VF typography |
+| [universal-style-mastery](reelforge/_skills/universal-style-mastery/SKILL.md) | 22-StylePack routing (`route_style`), same-track viral benchmarking, Flow + Colab GPU recipes, pure-CPU `mini3d` / `puppet2d`, `editorial_clean` VF typography |
+| [viral-style-benchmark](reelforge/_skills/viral-style-benchmark/SKILL.md) | 7-track 30-reference viral benchmark registry (`benchmark-style`), 6-axis `>= 85` anti-toy-quality gate, and Colab GPU / Flow recipe bridge (`cloud-recipe`) |
 
 4 redundant manuals were pruned by pre-registered blinded 3x3 ablation ([docs/PROSE_AUDIT_AND_ABLATION.md](docs/PROSE_AUDIT_AND_ABLATION.md)); enforceable rules live in `reelforge schema`, `reelforge lint-rules`, `reelforge audio-realism` and `reelforge rhythm`.
 
