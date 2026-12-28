@@ -86,6 +86,13 @@ def test_motion_bridge_orphan_wrap_and_render_spec(tmp_path):
     assert Path(res["out"]).is_file()
     assert res["min_subtitle_wcag"] >= 7.0
     assert res["suppressed_frames"] >= 4
+    assert res["renderer_used"] == "pillow" and res["renderer_fallback_reason"] == ""
+
+    # Requesting playwright reports honest Pillow fallback rather than claiming playwright ran
+    spec_pw = spec.model_copy(update={"renderer": "playwright"})
+    res_pw = render_motion_spec(spec_pw, tmp_path / "motion_pw.mp4")
+    assert res_pw["renderer_requested"] == "playwright" and res_pw["renderer_used"] == "pillow"
+    assert res_pw["renderer"] == "pillow" and res_pw["renderer_fallback_reason"]
 
 
 def test_director_7_stage_receipt_chain_and_hard_locks(tmp_path, capsys):
@@ -194,3 +201,7 @@ def test_comfy_stack_lfs_parser_license_audit_mount_yaml_and_storage(tmp_path, c
     # 5. CLI audit returns exit code 1 when commercial_only blocks L3
     assert cli.main(["comfy-stack", "audit", "--manifest", str(mf_path), "--commercial-only"]) == 1
     assert json.loads(capsys.readouterr().out)["verdict"] == "FAIL"
+
+    # 6. query_hf_paths_info validates repo_id and URL-encodes revision
+    with pytest.raises(ValueError, match="invalid Hugging Face repo_id"):
+        comfy_stack.query_hf_paths_info("bad/repo/../../etc", ["a.safetensors"])

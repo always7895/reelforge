@@ -212,6 +212,7 @@ def build_talking_portrait_workflow(
     manifest: Path | str | Mapping[str, Any],
     *,
     num_frames_override: int | None = None,
+    audio_filename_override: str | None = None,
     allow_l2_conditional: bool = False,
 ) -> dict[str, Any]:
     """Compile a ComfyUI API graph for InfiniteTalk or Wan 2.2 S2V-14B with role_id resolution and GPU node injection."""
@@ -265,7 +266,7 @@ def build_talking_portrait_workflow(
             "clip_vision": _node("CLIPVisionLoader", clip_name=roles["wan_clip_vision_h"]["filename"]),
             "wav2vec": _node("DownloadAndLoadWav2VecModel", model=roles[wav2vec_role]["filename"], base_precision="fp16", load_device="main_device"),
             "portrait": _node("LoadImage", image=spec.portrait_image.name),
-            "audio": _node("LoadAudio", audio=spec.audio_wav.name),
+            "audio": _node("LoadAudio", audio=audio_filename_override or spec.audio_wav.name),
             "audio_embeds": _node(
                 "MultiTalkWav2VecEmbeds",
                 wav2vec_model=["wav2vec", 0],
@@ -340,7 +341,7 @@ def build_talking_portrait_workflow(
             "text_encoder": _node("LoadWanVideoT5TextEncoder", model_name=roles["wan_shared_umt5_fp8"]["filename"], precision=gpu_plan.node_base_precision),
             "audio_encoder": _node("AudioEncoderLoader", audio_encoder_name=roles[wav2vec_role]["filename"]),
             "portrait": _node("LoadImage", image=spec.portrait_image.name),
-            "audio": _node("LoadAudio", audio=spec.audio_wav.name),
+            "audio": _node("LoadAudio", audio=audio_filename_override or spec.audio_wav.name),
             "audio_encode": _node("AudioEncoderEncode", audio_encoder=["audio_encoder", 0], audio=["audio", 0]),
             "text_embeds": _node("WanVideoTextEncode", t5=["text_encoder", 0], positive_prompt=spec.prompt, negative_prompt=spec.negative_prompt),
             "s2v_cond": _node(
@@ -456,8 +457,10 @@ def plan_talking_portrait(
         max_frames=spec.max_frames,
     )
     num_frames = spec.num_frames if spec.num_frames is not None else pad_info["num_frames"]
+    audio_node_name = Path(pad_info["wav_16k_mono"]).name if pad_info.get("wav_16k_mono") else Path(pad_info["wav_48k"]).name
     wf = build_talking_portrait_workflow(
-        spec, manifest, num_frames_override=num_frames, allow_l2_conditional=allow_l2_conditional,
+        spec, manifest, num_frames_override=num_frames, audio_filename_override=audio_node_name,
+        allow_l2_conditional=allow_l2_conditional,
     )
     wf_path = dest / f"{spec.job_id}_workflow_api.json"
     atomic_write_json(wf_path, wf["graph"])
@@ -488,17 +491,35 @@ def submit_talking_portrait(
     token: str | None = None,
     allow_l2_conditional: bool = False,
 ) -> dict[str, Any]:
-    """Plan and dispatch a talking-portrait workflow via existing ComfyRemoteBackend queue/polling."""
-    plan = plan_talking_portrait(spec, manifest, out_dir, allow_l2_conditional=allow_l2_conditional)
+    """Plan, upload portrait + padded audio inputs, and dispatch workflow via ComfyRemoteBackend."""
     remote = ComfyRemoteBackend(Path(out_dir), url=url, token=token)
+    if not remote.url:
+        raise BackendError("no ComfyUI URL is set; pass --url or set REELFORGE_COMFY_URL")
     if is_local(remote.url) and local_gpu_disabled():
         raise BackendError("local ComfyUI blocked because local GPU is disabled (REELFORGE_DISABLE_LOCAL_GPU)")
+    if not spec.portrait_image.is_file():
+        raise FileNotFoundError(f"missing portrait image {spec.portrait_image}")
+
+    plan = plan_talking_portrait(spec, manifest, out_dir, allow_l2_conditional=allow_l2_conditional)
+    audio_to_upload = Path(plan["audio_pad"]["wav_16k_mono"] or plan["audio_pad"]["wav_48k"])
+    remote._upload(spec.portrait_image, spec.portrait_image.name)
+    remote._upload(audio_to_upload, audio_to_upload.name)
+
     wf_graph = json.loads(Path(plan["workflow_path"]).read_text(encoding="utf-8"))
-    resp = remote._json("/prompt", {"prompt": wf_graph, "client_id": f"reelforge-{spec.job_id}"})
+    payload_bytes = json.dumps({"prompt": wf_graph, "client_id": f"reelforge-{spec.job_id}"}).encode("utf-8")
+    resp = remote._json("/prompt", payload_bytes)
+    if resp.get("error") or resp.get("node_errors"):
+        raise BackendError(f"ComfyUI /prompt rejected workflow: {resp.get('error') or resp.get('node_errors')}")
     prompt_id = str(resp.get("prompt_id", ""))
     if not prompt_id:
         raise BackendError(f"ComfyUI server did not return prompt_id: {resp}")
-    return {**plan, "status": "submitted", "prompt_id": prompt_id, "server_url": remote.url}
+    return {
+        **plan,
+        "status": "submitted",
+        "prompt_id": prompt_id,
+        "server_url": remote.url,
+        "uploaded_inputs": [spec.portrait_image.name, audio_to_upload.name],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -37,10 +37,13 @@ _BRADFORD = np.array([
 _BRADFORD_INV = np.linalg.inv(_BRADFORD)
 
 
-def srgb_to_xyz_d65(rgb: np.ndarray) -> np.ndarray:
-    """Convert sRGB (uint8 [0..255] or float32 [0..1]) to linear D65 XYZ (float64)."""
-    arr = np.asarray(rgb, dtype=np.float32)
-    if arr.max(initial=0.0) > 1.0001 or np.asarray(rgb).dtype == np.uint8:
+def srgb_to_xyz_d65(rgb: np.ndarray, *, normalized: bool | None = None) -> np.ndarray:
+    """Convert sRGB (uint8/0..255 when normalized=False, or float 0..1 when normalized=True) to linear D65 XYZ."""
+    raw = np.asarray(rgb)
+    arr = raw.astype(np.float32)
+    if normalized is False:
+        arr = arr / 255.0
+    elif normalized is None and (arr.max(initial=0.0) > 1.0001 or raw.dtype == np.uint8):
         arr = arr / 255.0
     arr = np.clip(arr, 0.0, 1.0).astype(np.float64)
     linear = np.where(arr <= 0.04045, arr / 12.92, ((arr + 0.055) / 1.055) ** 2.4)
@@ -72,11 +75,16 @@ def xyz_to_lab_d65(xyz: np.ndarray) -> np.ndarray:
     return np.stack([L, a, b], axis=-1)
 
 
-def rgb_to_lab_d65(rgb: np.ndarray, *, white_ref_rgb: np.ndarray | None = None) -> np.ndarray:
+def rgb_to_lab_d65(
+    rgb: np.ndarray,
+    *,
+    white_ref_rgb: np.ndarray | None = None,
+    normalized: bool | None = None,
+) -> np.ndarray:
     """Convert sRGB (0..255 or 0..1) to float64 CIE L*a*b* with optional Bradford whitepoint adaptation."""
-    xyz = srgb_to_xyz_d65(rgb)
+    xyz = srgb_to_xyz_d65(rgb, normalized=normalized)
     if white_ref_rgb is not None:
-        src_white = srgb_to_xyz_d65(np.asarray(white_ref_rgb, dtype=np.float32))
+        src_white = srgb_to_xyz_d65(np.asarray(white_ref_rgb, dtype=np.float32), normalized=normalized)
         xyz = bradford_adapt_xyz(xyz, src_white)
     return xyz_to_lab_d65(xyz)
 
@@ -172,8 +180,8 @@ def cielab_color_truth_check(
     limit = (1.0 if cgi_passthrough else 3.5) if max_de00 is None else float(max_de00)
     measured_rgb = _mean_roi_rgb(frame_bgr, roi)
     white_rgb = _mean_roi_rgb(frame_bgr, white_ref_roi) if white_ref_roi is not None else None
-    lab_meas = rgb_to_lab_d65(measured_rgb, white_ref_rgb=white_rgb)
-    lab_ref = rgb_to_lab_d65(np.asarray(ref_rgb, dtype=np.float32))
+    lab_meas = rgb_to_lab_d65(measured_rgb, white_ref_rgb=white_rgb, normalized=False)
+    lab_ref = rgb_to_lab_d65(np.asarray(ref_rgb, dtype=np.float32), normalized=False)
     de00 = ciede2000(lab_meas, lab_ref)
     fails = []
     if de00 > limit:

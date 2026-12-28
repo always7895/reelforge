@@ -119,7 +119,7 @@ def test_lip_sync_v7_bilabial_bpm_only_and_excludes_f():
     ev_good = [
         {"word": "ball", "phoneme": "b", "start": 0.50},
         {"word": "paper", "phoneme": "p", "start": 1.50},
-        {"word": "mama", "phoneme": "m", "start": 2.50},
+        {"word": "們", "start": 2.50},
         {"word": "fire", "phoneme": "f", "start": 1.00},  # labiodental 'f' MUST be excluded!
     ]
     r_ph = lip_sync_gate.bilabial_closure_check(aperture, fps, ev_good, mode="phoneme")
@@ -217,6 +217,11 @@ def test_color_truth_gate_ciede2000_bradford_and_motion_immune_flash(tmp_path, c
     frame_tinted = np.full((64, 64, 3), (42, 105, 195), dtype=np.uint8)  # shifted tint
     r_tint = color_truth_gate.cielab_color_truth_check(frame_tinted, ref_rgb, cgi_passthrough=True)
     assert r_tint["verdict"] == "FAIL" and any("CGI_LUT_CONTAMINATION" in f for f in r_tint["fails"])
+
+    # 2b. Dark near-black RGB(1,1,1) vs RGB(2,2,2) regression: must NOT be misinterpreted as normalized white L*=100!
+    frame_dark = np.full((32, 32, 3), (1, 1, 1), dtype=np.uint8)
+    r_dark = color_truth_gate.cielab_color_truth_check(frame_dark, (2.0, 2.0, 2.0), cgi_passthrough=True)
+    assert r_dark["lab_measured"][0] < 1.0 and r_dark["delta_e00"] < 1.0 and r_dark["verdict"] == "PASS"
 
     # 3. High-motion waterfall positive sample (high MAD every frame, steady luminance -> 0 false positives!)
     rng = np.random.default_rng(7)

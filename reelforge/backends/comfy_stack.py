@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -33,6 +34,7 @@ SCHEMA_VERSION = "comfy-stack-manifest/v1"
 DEFAULT_DRIVE_MODELS_DIR = "/content/drive/MyDrive/comfyui_models"
 LicenseTier = Literal["L1_COMMERCIAL_OK", "L2_CONDITIONAL", "L3_NON_COMMERCIAL_ONLY"]
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HF_REPO_RX = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _MOUNT_KEYS: tuple[tuple[str, str], ...] = (
     ("diffusion_models", "diffusion_models"),
     ("unet", "diffusion_models"),
@@ -119,7 +121,12 @@ def query_hf_paths_info(
     token: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query Hugging Face `POST /api/models/{repo}/paths-info/{revision}` using stdlib urllib only."""
-    url = f"https://huggingface.co/api/models/{repo_id}/paths-info/{revision}"
+    if not _HF_REPO_RX.fullmatch(repo_id):
+        raise ValueError(f"invalid Hugging Face repo_id {repo_id!r}; expected 'owner/name'")
+    if not revision or not revision.strip():
+        raise ValueError("revision cannot be empty")
+    rev_q = urllib.parse.quote(revision.strip(), safe="")
+    url = f"https://huggingface.co/api/models/{repo_id}/paths-info/{rev_q}"
     body = json.dumps({"paths": paths, "expand": True}).encode("utf-8")
     headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "reelforge-comfy-stack/7.0"}
     if token:

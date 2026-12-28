@@ -10,6 +10,7 @@ import pytest
 
 from reelforge import cli
 from reelforge.backends.base import BackendError
+from reelforge.backends.comfy_remote import ComfyRemoteBackend
 from reelforge.backends.talking_portrait import (
     InsufficientHostMemoryError,
     TalkingPortraitSpec,
@@ -18,6 +19,7 @@ from reelforge.backends.talking_portrait import (
     plan_talking_portrait,
     resolve_manifest_roles,
     select_gpu_precision,
+    submit_talking_portrait,
 )
 from reelforge.media import Encoder, probe
 from reelforge.post.lipsync_adapters import pad_audio_to_4n_plus_1
@@ -228,6 +230,54 @@ def test_conform_fps_with_audio_remux_and_cli_plan(tmp_path, capsys):
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["status"] == "HOLD" and (cli_out["num_frames"] - 1) % 4 == 0
     assert Path(cli_out["workflow_path"]).is_file()
-    # Direct planner parity
+    # Direct planner parity AND LoadAudio binds the exact padded 4n+1 WAV (NOT unpadded original!)
     direct = plan_talking_portrait(TalkingPortraitSpec.model_validate_json(spec_path.read_bytes()), mf_path, tmp_path / "out2")
     assert direct["num_frames"] == cli_out["num_frames"]
+    wf_saved = json.loads(Path(direct["workflow_path"]).read_text(encoding="utf-8"))
+    assert wf_saved["audio"]["inputs"]["audio"] == Path(direct["audio_pad"]["wav_16k_mono"]).name
+    assert wf_saved["audio"]["inputs"]["audio"] != wav.name
+
+
+def test_submit_talking_portrait_uploads_and_posts_bytes(tmp_path, monkeypatch):
+    mf_path = tmp_path / "MANIFEST.json"
+    mf_path.write_text(json.dumps(_sample_manifest()), encoding="utf-8")
+    portrait = tmp_path / "portrait.png"
+    portrait.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    wav = _write_wav(tmp_path / "orig_voice.wav", duration_s=1.0, sr=48000)
+    spec = TalkingPortraitSpec(
+        job_id="sub_tp", model="infinitetalk", portrait_image=portrait, audio_wav=wav,
+        prompt="studio speaker", consent_recorded=True,
+    )
+
+    # Empty URL raises BackendError cleanly
+    monkeypatch.delenv("REELFORGE_COMFY_URL", raising=False)
+    with pytest.raises(BackendError, match="no ComfyUI URL"):
+        submit_talking_portrait(spec, mf_path, tmp_path / "out_empty")
+
+    # Mock _call to assert bytes payload, both input uploads, and prompt submission
+    calls: list[tuple[str, bytes | None, str]] = []
+
+    def _fake_call(self, path: str, data: bytes | None = None, content_type: str = "application/json") -> bytes:
+        assert data is None or isinstance(data, bytes), f"expected bytes, got {type(data)}"
+        calls.append((path, data, content_type))
+        if path == "/prompt":
+            body = json.loads(data.decode("utf-8"))
+            assert body["prompt"]["audio"]["inputs"]["audio"] == "sub_tp_16k_mono.wav"
+            return json.dumps({"prompt_id": "pid-12345"}).encode("utf-8")
+        return b"{}"
+
+    monkeypatch.setattr(ComfyRemoteBackend, "_call", _fake_call)
+    res = submit_talking_portrait(spec, mf_path, tmp_path / "out_ok", url="https://comfy.example.com")
+    assert res["status"] == "submitted" and res["prompt_id"] == "pid-12345"
+    assert res["uploaded_inputs"] == ["portrait.png", "sub_tp_16k_mono.wav"]
+    assert [c[0] for c in calls] == ["/upload/image", "/upload/image", "/prompt"]
+
+    # Server node_errors raises BackendError
+    def _fake_err(self, path: str, data: bytes | None = None, content_type: str = "application/json") -> bytes:
+        if path == "/prompt":
+            return json.dumps({"node_errors": {"model": "missing weight"}}).encode("utf-8")
+        return b"{}"
+
+    monkeypatch.setattr(ComfyRemoteBackend, "_call", _fake_err)
+    with pytest.raises(BackendError, match="rejected workflow"):
+        submit_talking_portrait(spec, mf_path, tmp_path / "out_err", url="https://comfy.example.com")

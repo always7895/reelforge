@@ -343,10 +343,17 @@ def render_motion_spec(spec: MotionSpec, out_mp4: Path | str) -> dict[str, Any]:
                     min_wcag = wcag if min_wcag is None else min(min_wcag, wcag)
             enc.write(frame)
 
+    fallback_reason = (
+        "playwright HTML bridge not enabled in offline CPU pass; rendered deterministically via Pillow"
+        if spec.renderer == "playwright" else ""
+    )
     return {
         "out": str(out_path),
         "sha256": sha256_file(out_path),
-        "renderer": spec.renderer,
+        "renderer": "pillow",
+        "renderer_requested": spec.renderer,
+        "renderer_used": "pillow",
+        "renderer_fallback_reason": fallback_reason,
         "frames": total_frames,
         "fps": spec.fps,
         "k_env": round(k_env, 6),
