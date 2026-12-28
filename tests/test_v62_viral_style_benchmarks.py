@@ -141,7 +141,7 @@ def _make_high_craft_video(path: Path, fps: int = 12) -> Path:
 
 # ==================== 1. Version & 7-Track 30-Reference Viral Benchmark Registry ====================
 def test_version_and_7_track_30_reference_registry():
-    assert reelforge.__version__ == "6.3.0"
+    assert reelforge.__version__ == "7.0.0"
     benches = list_style_benchmarks()
     expected_ids = {
         "luxury_editorial",
@@ -334,7 +334,7 @@ def test_cli_benchmark_style_and_cloud_recipe_and_5th_skill(tmp_path, capsys):
     assert cli.main(["skills", "install", "--dest", str(dest)]) == 0
     s_out = json.loads(capsys.readouterr().out)
     assert "viral-style-benchmark/SKILL.md" in s_out["installed"]
-    assert len(list(skills.SKILLS.glob("*/SKILL.md"))) == 5
+    assert len(list(skills.SKILLS.glob("*/SKILL.md"))) == 7
 
     hyg = lint_docs_and_skills(ROOT, max_skill_bytes=3200, max_skill_lines=40)
     assert hyg["verdict"] == "PASS", hyg

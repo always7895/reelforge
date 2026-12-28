@@ -52,7 +52,14 @@
   reelforge route [--kind video] [--no-local-gpu]  inspect engine routing and local GPU isolation lock
   reelforge screen IN.mp4 -o OUT.mp4               Tella-style audio-preserving screen composer (zoom, PiP, -14 LUFS)
   reelforge localize SRC --target-lang ja --out D  isochronous dubbing & subtitle localization (atempo clamped [0.85, 1.25])
-  reelforge lip-sync VIDEO.mp4                     CPU mouth-activity vs speech-envelope sync check
+  reelforge lip-sync VIDEO.mp4 [--strict-naturalness]  CPU mouth-activity, RANSAC liveliness, 8 kHz air & b/p/m sync check
+  reelforge talking-portrait plan|submit SPEC.json --manifest M.json  ComfyUI 14B InfiniteTalk / Wan2.2-S2V planner & runner
+  reelforge doc-timeline validate|assemble DOC.json --out FILM.mp4    Audio-first J/L-cut validator & Room Tone mixer
+  reelforge shorts-rhythm VIDEO.mp4 [--timeline T.json]               Short-form groove, beat-snap & 1.00x speed QA gate
+  reelforge color-truth VIDEO.mp4 [--timeline T.json]                 Float32 D65 CIELAB dE00 & motion-immune flash jump gate
+  reelforge motion-bridge render SPEC.json --out CLIP.mp4             Declarative frameless subtitles & clamped camera envelope
+  reelforge director run|status|verify PROJECT.json --out DIR         7-stage SHA256-chained Director state machine (HOLD lock)
+  reelforge comfy-stack plan|verify|mount-yaml|audit --manifest M.json  comfy-stack-manifest/v1 rights, space & mount manager
   reelforge broll TIMELINE.json --broll-dir DIR --out OUT.json  insert B-Roll over long talking cuts (0-frame lip-sync)
   reelforge init [--out FILE]                      detect cross-hardware tier and configured cloud lanes
   reelforge harness setup --root DIR [--apply]     register MCP + skills safely across AI harnesses (dry-run default)
@@ -97,7 +104,14 @@ TOOLS = {"fx": "backends.threejs_fx", "manim": "backends.manim_fx", "diffusers":
          "blender-stage": "backends.blender_stage",
          "anti-slop": "qa.anti_slop",
          "enhance-stage": "backends.enhance_stage",
-         "produce-bible": "planner.production_bible"}
+         "produce-bible": "planner.production_bible",
+         "talking-portrait": "backends.talking_portrait",
+         "doc-timeline": "post.doc_timeline",
+         "shorts-rhythm": "qa.shorts_rhythm_gate",
+         "color-truth": "qa.color_truth_gate",
+         "motion-bridge": "post.motion_bridge",
+         "director": "director.studio",
+         "comfy-stack": "backends.comfy_stack"}
 
 
 def main(argv=None) -> int:

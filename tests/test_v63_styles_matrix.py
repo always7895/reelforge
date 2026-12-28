@@ -16,7 +16,7 @@ _SAFE_ID_RX = re.compile(r"^[a-z0-9_]+$")
 
 
 def test_100_styles_registry_categories_tiers_and_mappings():
-    assert reelforge.__version__ == "6.3.0"
+    assert reelforge.__version__ == "7.0.0"
     all_specs = styles_matrix.list_style_matrix()
     assert len(all_specs) == 100
     assert len(styles_matrix.STYLE_MATRIX_CATEGORIES) == 10
