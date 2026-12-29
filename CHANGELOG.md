@@ -2,6 +2,16 @@
 
 ## 繁體中文
 
+### v7.0.0
+
+- **ComfyUI 14B 說話人像後端（`reelforge/backends/talking_portrait.py`, `post/lipsync_adapters.py`, `reelforge talking-portrait`）**：以 `comfy-stack-manifest/v1` `role_id` 全面解耦 InfiniteTalk 與 Wan 2.2 S2V-14B（強制區分互斥之 `draft_4step` 與 `master_20step` 預設），內建 `pad_audio_to_4n_plus_1()` 無損 48 kHz ＋ 16 kHz mono 音訊補齊、節點級 `select_gpu_precision()` 精度／注意力／BlockSwap 直接寫入 ComfyUI JSON、`< 24 GB` Host RAM OOM 硬阻斷，以及光流／幀重採樣 `conform_fps_with_audio_remux()`。
+- **紀錄片 Audio-First J/L-Cut 與連續 Room Tone 引擎（`reelforge/post/doc_timeline.py`, `reelforge doc-timeline`）**：提供可覆寫 `documentary_interview` / `shorts_social` / `broadcast_ebu` Profiles、靜音谷底與 `words.json` 切點吸附、短空鏡單側橋接衝突檢查、CJK／拉丁語速配秒檢核與連續帶限粉紅底噪防數位真空。
+- **對嘴自然度純 CPU 升級（`reelforge/qa/lip_sync_gate.py --strict-naturalness`）**：100% 向下相容既有 `run_gate()` 鍵值，新增 RANSAC 背景仿射去相機光流上半臉僵硬偵測（`STIFF_UPPER_FACE`）、譜減 8.0 kHz 斷崖空氣感檢核（免疫 `-48 LUFS` 室內底噪與低沉男聲），以及嚴格限定真雙唇音 `b/p/m`（排除唇齒音 `f`）之非對稱閉唇窗驗證。
+- **短影音節奏硬閘與零相位動態中頻 EQ 閃避（`reelforge/qa/shorts_rhythm_gate.py`, `post/audio_master.py`, `reelforge shorts-rhythm`）**：複用純 NumPy `beatsync.py` 檢核入拍延遲、對拍中位誤差、漂移與 `1.00x` 速度；新增零相位時變 1131 Hz Peaking Bell EQ（方案 A）與執行期探針 4 階 Linkwitz-Riley `acrossover` 備援（方案 B，`normalize=0` 零塌陷）。
+- **精確 float32 D65 CIELAB `ΔE00` 與去運動曝光閃跳偵測（`reelforge/qa/color_truth_gate.py`, `reelforge color-truth`）**：杜絕 8-bit Lab 誤差，實作標準 float32 sRGB -> 線性 D65 XYZ -> CIELAB `CIEDE2000` ＋選配 Bradford 色適應，並結合合法切點遮罩與局部 10 幀滑動 MAD 中位數突刺比精準捕捉單幀曝光閃跳。
+- **宣告式無底框雙階字幕與核半徑安全運鏡橋接（`reelforge/post/motion_bridge.py`, `reelforge motion-bridge`）**：閉式求解含 Lanczos4 核半徑 `r_k=4 px` 之整鏡平滑過掃包絡 `K_env`，強制 `BORDER_CONSTANT` 零邊界溢出、LANCZOS4 / `INTER_AREA` 抗混疊插值分流，以及 WCAG >= 7.0 無底框光學陰影字幕與抑制區間。
+- **7 階段 Director 狀態機、`comfy-stack` 管理器與 2 份精簡 Skills（`reelforge/director/studio.py`, `backends/comfy_stack.py`, `_skills/`）**：實作 7 階段 SHA256 收據鏈並將排程委派給 `cpm_dag.py`、硬鎖 `auto_publish_allowed=False` / `approve_spend=False`；純標準庫 `urllib` 驗證 HF LFS `oid`/`sha256`、`--commercial-only` 阻斷 L3 與未核實 L2、`hot_ssd` 優先序 `extra_model_paths.yaml` 生成與零自動刪除空間稽核，並新增 `talking-portrait-doc` 與 `comfy-stack-ops` 兩份 Lean Skills（7 份總計維持 `<= 3,150 B`）。
+
 ### v6.3.0
 
 - **100 風格正交組合矩陣（`reelforge/styles_matrix.py`, `reelforge styles --matrix` / `styles-matrix`）**：Clean-Room 擴充為 10 大類 × 10 支 = **100 種可組合視覺風格**（涵蓋電影敘事、商業產品、立體紙藝 `papercraft`、空間 `3DGS`、UI `Shotcraft`、動態 2D、動漫插畫、`Manim` 數科、膠片復古與社群鉤子），支援 `+` 正交修飾語組合，每支均映射至既有 22 `StylePack` 與 7 賽道 `STYLE_BENCHMARKS`。
@@ -308,6 +318,16 @@
 - 五組 Skills、單一指令入口 `framecraft`、涵蓋壓縮包的隱私掃描。
 
 ## English
+
+### v7.0.0
+
+- **ComfyUI 14B Talking-Portrait Backend (`reelforge/backends/talking_portrait.py`, `post/lipsync_adapters.py`, `reelforge talking-portrait`)**: Decouples InfiniteTalk and Wan 2.2 S2V-14B (`draft_4step` vs `master_20step` mutually exclusive presets) via `comfy-stack-manifest/v1` `role_id` resolution, adds `pad_audio_to_4n_plus_1()` lossless 48 kHz + 16 kHz mono padding, injects GPU precision/attention/BlockSwap directly into ComfyUI node JSON with `<24 GB` Host RAM OOM protection, and resamples FPS cleanly via `conform_fps_with_audio_remux()`.
+- **Documentary Audio-First J/L-Cut & Room Tone Engine (`reelforge/post/doc_timeline.py`, `reelforge doc-timeline`)**: Overridable `documentary_interview`, `shorts_social`, and `broadcast_ebu` profiles, pause-valley snapping, short B-roll single-side bridge collision checks, CJK/Latin pacing bands, and continuous band-limited pink room tone eliminating `-inf dB` digital silences.
+- **Strict Naturalness Lip-Sync QA Upgrade (`reelforge/qa/lip_sync_gate.py --strict-naturalness`)**: Preserves 100% backward compatibility with `run_gate()` while adding RANSAC background camera-motion subtraction (`STIFF_UPPER_FACE`), noise-subtracted 8.0 kHz brick-wall air checks (immune to room tone and deep voices), and strict true-bilabial `b/p/m` (excluding `f`) asymmetric closure verification.
+- **Shorts Rhythm Gate & Zero-Phase Vocal-Band EQ Ducking (`reelforge/qa/shorts_rhythm_gate.py`, `post/audio_master.py`, `reelforge shorts-rhythm`)**: Reuses pure-NumPy `beatsync.py` for beat entry, cut alignment, drift, and `1.00x` speed verification, plus zero-phase time-varying 1131 Hz Peaking Bell EQ (Method A) and runtime-probed 4th-order Linkwitz-Riley `acrossover` fallback (Method B, `normalize=0`).
+- **Float32 D65 CIELAB `ΔE00` & Motion-Immune Exposure Flash Gate (`reelforge/qa/color_truth_gate.py`, `reelforge color-truth`)**: Exact float32 sRGB -> linear D65 XYZ -> IEEE CIELAB `CIEDE2000` with optional Bradford chromatic adaptation, plus cut-masked 10-frame sliding MAD spike ratio catching single-frame flashes without false positives on high-motion shots.
+- **Kernel-Radius Safe Camera Envelope & Motion Bridge (`reelforge/post/motion_bridge.py`, `reelforge motion-bridge`)**: Analytical shot-wide overscan `K_env` (`r_k=4 px`), strict `BORDER_CONSTANT` zero-leak resampling, LANCZOS4 vs `INTER_AREA` anti-aliasing split, and frameless WCAG >= 7.0 optical-shadow dual-tier subtitles.
+- **7-Stage Director State Machine, `comfy-stack` Manager & 2 Lean Skills (`reelforge/director/studio.py`, `backends/comfy_stack.py`, `_skills/`)**: 7-stage SHA256 receipt chain delegating scheduling to `cpm_dag.py` with hard `auto_publish_allowed=False` / `approve_spend=False` locks, stdlib `urllib` HF LFS `oid`/`sha256` verification, `--commercial-only` L3/L2 license gating, priority `hot_ssd` `extra_model_paths.yaml` emission, non-destructive storage planning, and 7 total `SKILL.md` files kept within `<= 3,150 B`.
 
 ### v6.3.0
 

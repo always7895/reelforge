@@ -617,3 +617,239 @@ def master(source, out, lufs: float = -14.0, max_peak: float = -1.0) -> dict:
             gain += lufs - got["lufs"]
             limit -= max(0.0, got["true_peak"] - (max_peak - 0.4))  # AAC adds peaks of its own
     raise ValueError(f"cannot reach {lufs} LUFS below {max_peak} dBTP: last try {got}; reduce the dynamics of the mix")
+
+
+VOCAL_EQ_PROFILES: dict[str, dict[str, float]] = {
+    "shorts_social": {"target_lufs": -14.0, "max_peak_dbtp": -1.5},
+    "broadcast_ebu": {"target_lufs": -23.0, "max_peak_dbtp": -1.0},
+    "documentary_interview": {"target_lufs": -16.0, "max_peak_dbtp": -1.5},
+}
+_ACROSSOVER_CACHE: bool | None = None
+
+
+def has_ffmpeg_acrossover(*, force_refresh: bool = False) -> bool:
+    """Runtime probe checking whether local FFmpeg exposes the `acrossover` Linkwitz-Riley filter (>= 5.0)."""
+    global _ACROSSOVER_CACHE
+    if _ACROSSOVER_CACHE is not None and not force_refresh:
+        return _ACROSSOVER_CACHE
+    try:
+        out = run([tool("ffmpeg"), "-hide_banner", "-filters"]).stdout.decode("utf-8", "replace")
+        _ACROSSOVER_CACHE = bool(re.search(r"\bacrossover\b", out))
+    except Exception:
+        _ACROSSOVER_CACHE = False
+    return _ACROSSOVER_CACHE
+
+
+def _peaking_biquad_coeffs(f0_hz: float, q: float, gain_db: float, sr: int = RATE) -> tuple[float, float, float, float, float]:
+    """Robert Bristow-Johnson Audio EQ Cookbook Peaking EQ biquad coefficients (normalized a0=1)."""
+    if abs(gain_db) < 1e-4:
+        return 1.0, 0.0, 0.0, 0.0, 0.0
+    a_amp = 10.0 ** (gain_db / 40.0)
+    w0 = 2.0 * np.pi * f0_hz / float(sr)
+    cos_w0 = float(np.cos(w0))
+    alpha = float(np.sin(w0)) / (2.0 * float(q))
+    b0 = 1.0 + alpha * a_amp
+    b1 = -2.0 * cos_w0
+    b2 = 1.0 - alpha * a_amp
+    a0 = 1.0 + alpha / a_amp
+    a1 = -2.0 * cos_w0
+    a2 = 1.0 - alpha / a_amp
+    return b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0
+
+
+def _apply_zero_phase_biquad_block(block: np.ndarray, b0: float, b1: float, b2: float, a1: float, a2: float) -> np.ndarray:
+    """Zero-phase (exact frequency-domain) application of biquad response on one Hann-windowed stereo block."""
+    if abs(b0 - 1.0) < 1e-6 and abs(b1) < 1e-6 and abs(b2) < 1e-6:
+        return block.copy()
+    n = len(block)
+    n_fft = 1 << int(np.ceil(np.log2(max(16, n * 2))))
+    w = 2.0 * np.pi * np.fft.rfftfreq(n_fft)
+    z1 = np.exp(-1j * w)
+    z2 = z1 * z1
+    h = (b0 + b1 * z1 + b2 * z2) / (1.0 + a1 * z1 + a2 * z2)
+    mag = np.abs(h).astype(np.float64)[:, None]  # exact zero-phase (0 comb filtering)
+    spec = np.fft.rfft(block.astype(np.float64), n=n_fft, axis=0)
+    return np.fft.irfft(spec * mag, n=n_fft, axis=0)[:n].astype(np.float32)
+
+
+def peaking_eq_duck_samples(
+    bed_stereo: np.ndarray,
+    voice_mono: np.ndarray,
+    *,
+    sr: int = RATE,
+    f0_hz: float = 1131.37085,
+    q: float = 0.75,
+    duck_db: float = -3.0,
+    attack_ms: float = 15.0,
+    release_ms: float = 400.0,
+    threshold_dbfs: float = -30.0,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Method A: Zero-phase time-varying 400 Hz-3.2 kHz Peaking Bell EQ ducking over 16 ms Hann OLA windows."""
+    n = min(len(bed_stereo), len(voice_mono))
+    if n == 0:
+        return bed_stereo.copy(), {"mean_gain_db": 0.0, "min_gain_db": 0.0, "active_ratio": 0.0}
+    bed = bed_stereo[:n].astype(np.float32, copy=False)
+    vox = voice_mono[:n].astype(np.float64, copy=False)
+
+    win = max(64, int(round(0.016 * sr)))
+    if win % 2 == 1:
+        win += 1
+    hop = win // 2
+    hop_s = hop / float(sr)
+    a_att = float(np.exp(-hop_s / max(attack_ms / 1000.0, 1e-4)))
+    a_rel = float(np.exp(-hop_s / max(release_ms / 1000.0, 1e-4)))
+    thresh_lin = 10.0 ** (threshold_dbfs / 20.0)
+    full_lin = 10.0 ** ((threshold_dbfs + 14.0) / 20.0)
+
+    hann = np.hanning(win).astype(np.float32)
+    out = np.zeros((n, 2), dtype=np.float32)
+    norm = np.zeros(n, dtype=np.float32)
+    env = 0.0
+    gains: list[float] = []
+
+    for pos in range(0, n, hop):
+        end = min(n, pos + win)
+        seg_len = end - pos
+        v_seg = vox[pos:end]
+        rms = float(np.sqrt(np.mean(v_seg * v_seg) + 1e-18))
+        env = a_att * env + (1.0 - a_att) * rms if rms > env else a_rel * env + (1.0 - a_rel) * rms
+        if env <= thresh_lin:
+            g_db = 0.0
+        elif env >= full_lin:
+            g_db = float(duck_db)
+        else:
+            frac = (env - thresh_lin) / max(full_lin - thresh_lin, 1e-9)
+            g_db = float(duck_db) * frac
+        gains.append(g_db)
+
+        blk = np.zeros((win, 2), dtype=np.float32)
+        blk[:seg_len] = bed[pos:end]
+        b0, b1, b2, a1, a2 = _peaking_biquad_coeffs(f0_hz, q, g_db, sr=sr)
+        filt = _apply_zero_phase_biquad_block(blk, b0, b1, b2, a1, a2)
+        w_seg = hann[:seg_len]
+        out[pos:end] += filt[:seg_len] * w_seg[:, None]
+        norm[pos:end] += w_seg
+
+    safe_norm = np.maximum(norm, 1e-6)[:, None]
+    out /= safe_norm
+    g_arr = np.asarray(gains, dtype=np.float64)
+    return out, {
+        "mean_gain_db": round(float(g_arr.mean()), 3),
+        "min_gain_db": round(float(g_arr.min()), 3),
+        "active_ratio": round(float((g_arr < -0.25).mean()), 3),
+    }
+
+
+def duck_vocal_band_eq(
+    bed: Path | str | None,
+    voice: Path | str,
+    out: Path | str,
+    seconds: float,
+    *,
+    profile: str = "shorts_social",
+    method: Literal["auto", "peaking_eq", "ffmpeg_lr4"] = "auto",
+    duck_db: float = -3.0,
+    attack_ms: float = 15.0,
+    release_ms: float = 400.0,
+    bed_db: float = -12.0,
+    loop: bool = False,
+    apply_loudnorm: bool = True,
+) -> dict[str, Any]:
+    """Zero-phase 400 Hz-3.2 kHz vocal-band dynamic EQ ducking with LR4 acrossover fallback and profile loudnorm."""
+    if profile not in VOCAL_EQ_PROFILES:
+        raise ValueError(f"unknown audio profile {profile!r}; choose {', '.join(VOCAL_EQ_PROFILES)}")
+    if seconds <= 0:
+        raise ValueError("seconds must be positive")
+    if duck_db > 0.0 or duck_db < -12.0:
+        raise ValueError("duck_db must be in [-12.0, 0.0]")
+    prof = VOCAL_EQ_PROFILES[profile]
+    out_path = Path(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fallback_reason = ""
+    chosen = method
+    if chosen == "auto":
+        chosen = "peaking_eq"
+    elif chosen == "ffmpeg_lr4" and not has_ffmpeg_acrossover():
+        chosen = "peaking_eq"
+        fallback_reason = "ffmpeg acrossover filter unavailable; fell back to Method A (peaking_eq)"
+
+    if chosen == "ffmpeg_lr4" and bed is not None:
+        src_bed = [*(["-stream_loop", "-1"] if loop else []), "-i", str(bed)]
+        fit, cut = f"apad,atrim=end={seconds + 0.5:.6f}", f"atrim=end={seconds:.6f}"
+        graph = (
+            f"[0:a:0]aresample={RATE},aformat=channel_layouts=stereo,volume={bed_db:.2f}dB,{fit},"
+            f"acrossover=split='400 3200':order=4th[lo][mid][hi];"
+            f"[1:a:0]aresample={RATE},aformat=channel_layouts=stereo,{fit},asplit[key][vox];"
+            f"[mid][key]sidechaincompress=threshold=0.031:ratio=2.2:attack={attack_ms:g}:release={release_ms:g}:makeup=1[mid_d];"
+            f"[lo][mid_d][hi]amix=inputs=3:weights='1 1 1':normalize=0,{cut}[bed_eq];"
+            f"[vox]{cut}[speech];"
+            f"[bed_eq][speech]amix=inputs=2:weights='1 1':normalize=0:duration=first[mix]"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            raw_mix = Path(td) / "lr4_mix.wav"
+            run([
+                tool("ffmpeg"), "-v", "error", "-y", "-nostdin",
+                *src_bed, "-i", str(voice),
+                "-filter_complex", graph, "-map", "[mix]", "-c:a", "pcm_f32le", str(raw_mix),
+            ], out=raw_mix)
+            loud = master(raw_mix, out_path, lufs=prof["target_lufs"], max_peak=prof["max_peak_dbtp"]) if apply_loudnorm else None
+            if not apply_loudnorm:
+                out_path.write_bytes(raw_mix.read_bytes())
+        return {
+            "out": str(out_path),
+            "method_used": "ffmpeg_lr4",
+            "fallback_reason": fallback_reason,
+            "profile": profile,
+            "acrossover_available": True,
+            "loudnorm": loud,
+        }
+
+    # Method A (default): pure NumPy zero-phase time-varying Peaking Bell EQ (f0=1131 Hz, Q=0.75)
+    n = max(1, int(round(seconds * RATE)))
+    vox_stereo = _load_stereo_f32(Path(voice))
+    vox_pad = np.zeros((n, 2), dtype=np.float32)
+    take_v = min(n, len(vox_stereo))
+    vox_pad[:take_v] = vox_stereo[:take_v]
+    vox_mono = vox_pad.mean(axis=1)
+
+    if bed is not None and Path(bed).is_file():
+        bed_raw = _load_stereo_f32(Path(bed))
+        if loop and len(bed_raw) > 0 and len(bed_raw) < n:
+            reps = (n + len(bed_raw) - 1) // len(bed_raw)
+            bed_raw = np.tile(bed_raw, (reps, 1))
+        bed_pad = np.zeros((n, 2), dtype=np.float32)
+        take_b = min(n, len(bed_raw))
+        bed_pad[:take_b] = bed_raw[:take_b] * np.float32(10.0 ** (bed_db / 20.0))
+        bed_eq, eq_stats = peaking_eq_duck_samples(
+            bed_pad, vox_mono, sr=RATE, duck_db=duck_db, attack_ms=attack_ms, release_ms=release_ms,
+        )
+    else:
+        bed_eq = np.zeros((n, 2), dtype=np.float32)
+        eq_stats = {"mean_gain_db": 0.0, "min_gain_db": 0.0, "active_ratio": 0.0}
+
+    mix = np.clip(bed_eq + vox_pad, -1.0, 1.0)
+    with tempfile.TemporaryDirectory() as td:
+        raw_mix = Path(td) / "peaking_mix.wav"
+        with wave.open(str(raw_mix), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(RATE)
+            wf.writeframes((mix * 32767.0).astype("<i2").tobytes())
+        if apply_loudnorm:
+            loud = master(raw_mix, out_path, lufs=prof["target_lufs"], max_peak=prof["max_peak_dbtp"])
+        else:
+            out_path.write_bytes(raw_mix.read_bytes())
+            loud = None
+
+    return {
+        "out": str(out_path),
+        "method_used": "peaking_eq",
+        "fallback_reason": fallback_reason,
+        "profile": profile,
+        "eq_center_hz": 1131.37,
+        "eq_q": 0.75,
+        "eq_stats": eq_stats,
+        "acrossover_available": has_ffmpeg_acrossover(),
+        "loudnorm": loud,
+    }
