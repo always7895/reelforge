@@ -1,5 +1,12 @@
 # Changelog
 
+## v7.1.0 (2026-12-30)
+
+### Smart Workspace Hygiene & Quarantine Auto-Clean
+- Extended `reelforge clean` with backward-compatible `--preset workspace`, `backups` (keeps newest N copies, never deletes orphan backups without primary, excludes `.bak.<media/code>`), `scratch` (nested lock recursion & whole-dir fresh-file grace guard), and `redundant` (Referenced-Asset Shield covering manifests, `publish_report_*.json`, `*_report*.json`, and hard protection for `film_A/B.mp4`).
+- Added safe quarantine workflow (`--quarantine --apply`, `--restore <run_id>` with strict `run_id` allowlist, Windows reserved-name guard, SHA256 verification, and no-overwrite protection, plus `--purge-quarantine --older-than-days`).
+- Added `AutoCleanPolicy` / `auto_clean_workspace()`, `reelforge autopilot --auto-clean` / `REELFORGE_AUTO_CLEAN=1` (skips cleanup on failure), and Studio `POST /api/clean`.
+
 ## 繁體中文
 
 ### v7.0.0

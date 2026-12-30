@@ -25,7 +25,7 @@ Install `reelforge` directly from its tagged release on GitHub (requires `git`):
 pip install "reelforge @ git+https://github.com/always7895/reelforge.git@v7.1.0"
 ```
 
-### Smart Disk Hygiene & Auto-Clean (v7.1.0)
+Smart Disk Hygiene & Auto-Clean (v7.1.0):
 - `reelforge clean out --preset workspace` previews safe cleanup across `runs`, `cache`, `temp`, `backups` (keeps newest N copies, never deletes orphan backups without primary), `scratch` (respects nested active locks & grace period), and `redundant` (exact SHA256 duplicates & archived drafts strictly outside the Referenced-Asset Shield).
 - Add `--quarantine --apply` to move candidates into `DIR/.reelforge_quarantine/<run_id>/` with SHA256-verified `--restore <run_id>` and `--purge-quarantine --older-than-days 14`.
 - Post-pipeline auto-clean via `reelforge autopilot ... --auto-clean` or `REELFORGE_AUTO_CLEAN=1` (always skips cleanup on failed runs) and Studio `POST /api/clean`.
@@ -43,7 +43,7 @@ ReelForge checks structure: a moving first 2 seconds, rhythm, readable text, sou
 Needs Python 3.11+. FFmpeg comes from your system or from the `ffmpeg` extra; `ffprobe` is used when present and not required.
 
 ```bash
-pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v7.0.0"
+pip install "reelforge[ffmpeg] @ git+https://github.com/always7895/reelforge.git@v7.1.0"
 reelforge doctor
 reelforge autopilot --demo --out out/demo
 ```
