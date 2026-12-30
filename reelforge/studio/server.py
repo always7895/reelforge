@@ -323,7 +323,9 @@ class Studio:
         if a.restore_run_id:
             return restore_quarantine(target, a.restore_run_id)
         items = find(target, WORKSPACE_PRESET, days=0, keep_backups=a.keep_backups, min_age_minutes=a.min_age_minutes)
-        if a.apply and a.quarantine:
+        if a.apply:
+            if not a.quarantine:
+                raise Refused(HTTPStatus.BAD_REQUEST, "hard delete without quarantine is disabled in Studio")
             return quarantine_items(target, items)
         return {
             "applied": False,

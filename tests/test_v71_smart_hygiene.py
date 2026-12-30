@@ -165,8 +165,41 @@ def test_adversarial_run_id_nested_lock_and_bak_media_guard(tmp_path: Path):
     assert nested_lock_tmp not in paths
     assert nested_lock_file not in paths
 
-    for bad_id in ("", ".", "..", "C:evil", "../escape", "a/b", "a\\b", "-bad"):
+    for bad_id in ("", ".", "..", "C:evil", "../escape", "a/b", "a\\b", "-bad", "CON", "nul", "COM1", "lpt9"):
         with pytest.raises(ValueError):
             clean.restore_quarantine(ws, bad_id)
         with pytest.raises(ValueError):
-            clean.quarantine_items(ws, [], run_id=bad_id) if bad_id == "__never__" else clean._validate_run_id(bad_id)
+            clean._validate_run_id(bad_id)
+
+
+def test_hard_protect_film_publish_report_and_no_overwrite_restore(tmp_path: Path):
+    ws = tmp_path / "ws"
+    # Earlier copy must NOT cause film_A.mp4 to be flagged as duplicate
+    older_copy = _put(ws / "film_A_copy.mp4", "identical-master-video-bytes-0001")
+    os.utime(older_copy, (OLD_2H - 500, OLD_2H - 500))
+    master_film = _put(ws / "film_A.mp4", "identical-master-video-bytes-0001")
+    # publish_report_A.json must protect referenced media
+    pub_ref = _put(ws / "clips/s01_archived.mp4", "referenced-by-publish-report")
+    _put(ws / "publish_report_A.json", {"source": "clips/s01_archived.mp4"})
+    # Non-media markdown summary with _rejected in name must NOT be flagged
+    md_note = _put(ws / "notes/why_v1_rejected_summary.md", "audit notes")
+    # Scratch dir containing a fresh file must skip the entire dir
+    mix_old = _put(ws / "_tmp_mix/old.tmp", "old-bytes-123456")
+    mix_fresh = _put(ws / "_tmp_mix/fresh.tmp", "fresh-bytes-123456")
+    os.utime(mix_fresh, (time.time(), time.time()))
+    os.utime(ws / "_tmp_mix", (OLD_2H, OLD_2H))
+
+    items = clean.find(ws, ("scratch", "redundant"), days=0, min_age_minutes=60)
+    paths = {it.path for it in items}
+    assert older_copy in paths
+    assert master_film not in paths
+    assert pub_ref not in paths
+    assert md_note not in paths
+    assert mix_old not in paths and mix_fresh not in paths
+
+    # Restore must refuse to overwrite an existing newer file at original path
+    q_res = clean.quarantine_items(ws, [clean.Item("redundant", older_copy, older_copy.stat().st_size, "dup")])
+    _put(older_copy, "user-created-newer-file")
+    rest = clean.restore_quarantine(ws, q_res["run_id"])
+    assert rest["restored"] == [] and len(rest["failed"]) == 1
+    assert older_copy.read_text(encoding="utf-8") == "user-created-newer-file"

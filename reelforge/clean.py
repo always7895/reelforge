@@ -60,10 +60,20 @@ SCRATCH_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".
 SCRATCH_DIR_RX = re.compile(r"^(?:_tmp.*|\.tmp.*|tmp_.*)$", re.IGNORECASE)
 SCRATCH_FILE_RX = re.compile(r"^(?:.*\.(?:pyc|pyo|tmp)|_tmp_.*)$", re.IGNORECASE)
 LOCK_NAMES = frozenset({"_flow_lock.d", ".lock", "_pause_all.flag"})
-REDUNDANT_DRAFT_RX = re.compile(r"(?:_archived(?:[._-]|$)|_rejected(?:[._-]|$))", re.IGNORECASE)
-SHIELD_MANIFEST_RX = re.compile(
-    r"^(?:brief\.json|manifest.*\.json|provenance\.json|timeline.*\.json|.*_index.*\.json|report\.json|storyboard\.json)$",
+REDUNDANT_DRAFT_RX = re.compile(
+    r"(?:_archived|_rejected)(?:[._-][A-Za-z0-9._-]*)?\.(?:mp4|mov|mkv|webm|wav|mp3|png|jpg|jpeg|webp)$",
     re.IGNORECASE,
+)
+HARD_PROTECT_FILE_RX = re.compile(
+    r"^(?:film_[AB]\.mp4|film_[AB]\.(?:made|timeline)\.json|publish_report_.*\.json|provenance\.json)$",
+    re.IGNORECASE,
+)
+SHIELD_MANIFEST_RX = re.compile(
+    r"^(?:brief\.json|manifest.*\.json|provenance\.json|timeline.*\.json|.*_index.*\.json|report\.json|.*_report.*\.json|publish_report.*\.json|storyboard\.json)$",
+    re.IGNORECASE,
+)
+WIN_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 )
 HARD_SKIP_DIRS = frozenset({".git", "publish", QUARANTINE_DIRNAME})
 
@@ -147,6 +157,8 @@ def _inside_root(root: Path, target: Path) -> bool:
 def _validate_run_id(run_id: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", run_id):
         raise ValueError(f"unsafe quarantine run_id: {run_id!r}")
+    if run_id.casefold() in WIN_RESERVED_NAMES:
+        raise ValueError(f"reserved device name in quarantine run_id: {run_id!r}")
     return run_id
 
 
@@ -257,6 +269,8 @@ def build_referenced_shield(root: Path) -> tuple[set[str], set[str]]:
 
 
 def _is_shielded(path: Path, shielded_names: set[str], shielded_paths: set[str]) -> bool:
+    if HARD_PROTECT_FILE_RX.fullmatch(path.name):
+        return True
     if path.name.casefold() in shielded_names:
         return True
     try:
@@ -265,7 +279,7 @@ def _is_shielded(path: Path, shielded_names: set[str], shielded_paths: set[str])
     except OSError:
         return True
     parts_low = {pt.casefold() for pt in path.parts}
-    return bool(parts_low & HARD_SKIP_DIRS) or path.name.casefold() == "provenance.json"
+    return bool(parts_low & HARD_SKIP_DIRS)
 
 
 def projects(root: Path) -> list[Path]:
@@ -385,8 +399,26 @@ def _scan_scratch(
     """Find aged residual _tmp*/tmp_*/__pycache__/.pytest_cache/*.pyc scratch files safely."""
     out: list[Item] = []
 
+    def _dir_has_fresh_file(d: Path) -> bool:
+        try:
+            for cur, subdirs, files_list in os.walk(d, followlinks=False):
+                cp = Path(cur)
+                if _is_link_or_junction(cp):
+                    subdirs[:] = []
+                    continue
+                if now - cp.stat().st_mtime < min_age_s:
+                    return True
+                for nm in files_list:
+                    fp = cp / nm
+                    if not _is_link_or_junction(fp) and now - fp.stat().st_mtime < min_age_s:
+                        return True
+                subdirs[:] = [sd for sd in subdirs if not _is_link_or_junction(cp / sd)]
+        except OSError:
+            return True
+        return False
+
     def _collect_dir_files(d: Path, reason: str) -> None:
-        if not _own(d) or _is_under_locked(d, locked) or _has_active_lock(d):
+        if not _own(d) or _is_under_locked(d, locked) or _has_active_lock(d) or _dir_has_fresh_file(d):
             return
         try:
             entries = sorted(d.iterdir())
@@ -526,11 +558,19 @@ def _is_hash_shielded(
     shielded_names: set[str],
     shielded_paths: set[str],
 ) -> bool:
-    """True when at least one shielded file under root already matches (size_bytes, sha256)."""
-    for sp_str in shielded_paths:
-        sp = Path(sp_str)
+    """True when at least one shielded or hard-protected file under root already matches (size_bytes, sha256)."""
+    candidates: set[Path] = {Path(sp_str) for sp_str in shielded_paths}
+    for nm in ("film_A.mp4", "film_B.mp4"):
+        for cur, subdirs, files_list in os.walk(root, followlinks=False):
+            cp = Path(cur)
+            if _is_link_or_junction(cp) or cp.name in (".git", QUARANTINE_DIRNAME):
+                subdirs[:] = []
+                continue
+            if nm in files_list:
+                candidates.add(cp / nm)
+    for sp in candidates:
         try:
-            if sp.is_file() and sp.stat().st_size == size_bytes and sha256_file(sp) == digest:
+            if sp.is_file() and not _is_link_or_junction(sp) and sp.stat().st_size == size_bytes and sha256_file(sp) == digest:
                 return True
         except OSError:
             continue
@@ -684,6 +724,9 @@ def restore_quarantine(root: Path, run_id: str) -> dict[str, Any]:
             failed.append({"rel": rel, "error": "missing source or escapes root"})
             continue
         try:
+            if dst.exists() or dst.is_symlink():
+                failed.append({"rel": rel, "error": "target already exists"})
+                continue
             if exp_sha and sha256_file(src) != exp_sha:
                 failed.append({"rel": rel, "error": "sha256 mismatch"})
                 continue

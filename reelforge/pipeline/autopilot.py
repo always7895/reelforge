@@ -2366,10 +2366,10 @@ def main(argv=None) -> int:
     report = f"publish_report_{a.variant}.json" if a.approve_publish else "draft_report.json" if a.draft else "report.json"
     print(f"{r['status']} in {r['took_s']} s{'' if r['error_code'] == ErrorCode.APPROVAL_STALE else f', see {a.out / report}'}")
     ok = r["status"] in ("PASS", "HOLD")
-    if ok or a.auto_clean or os.environ.get("REELFORGE_AUTO_CLEAN"):
+    ac_enabled = bool(a.auto_clean or os.environ.get("REELFORGE_AUTO_CLEAN", "").strip().lower() in ("1", "true", "yes", "on"))
+    if ac_enabled:
         from reelforge.clean import AutoCleanPolicy, auto_clean_workspace
-        ac_enabled = bool(a.auto_clean or os.environ.get("REELFORGE_AUTO_CLEAN", "").strip().lower() in ("1", "true", "yes", "on"))
-        ac = auto_clean_workspace(a.out, AutoCleanPolicy(enabled=ac_enabled), succeeded=ok)
+        ac = auto_clean_workspace(a.out, AutoCleanPolicy(enabled=True), succeeded=ok)
         if not ac.get("skipped") and ac.get("moved"):
             print(f"Auto-clean quarantined {len(ac['moved'])} files -> {ac['run_id']}")
     return 0 if ok else 2 if r["status"] == "WAITING" else 1
