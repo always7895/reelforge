@@ -1,5 +1,5 @@
 """ReelForge: video production engine with cloud, local and programmatic backends. No local GPU is required."""
-__version__ = "7.0.0"
+__version__ = "7.1.0"
 
 
 def requirement(extra: str = "") -> str:

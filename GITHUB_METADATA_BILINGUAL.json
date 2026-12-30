@@ -30,7 +30,7 @@
     ]
   },
   "release": {
-    "tag": "v7.0.0",
+    "tag": "v7.1.0",
     "target": "main",
     "title": "ReelForge v7.0.0",
     "draft": false,
