@@ -2317,6 +2317,7 @@ def main(argv=None) -> int:
     ap.add_argument("--force-republish", action="store_true", help="send again although a receipt says this film was sent")
     ap.add_argument("--draft", action="store_true", help="draft_A.mp4 with a short side of 540, from the finished shots; no gates, no package")
     ap.add_argument("--encoder", choices=(hardware.SOFTWARE, "auto"), help="auto: a hardware encoder that passes its test. Default: libx264 for the film, auto for a draft")
+    ap.add_argument("--auto-clean", action="store_true", help="quarantine safe scratch/temp/excess backups in --out after a successful run")
     fal_video.add_options(ap)
     memory.add_option(ap)
     a = ap.parse_args(argv)
@@ -2364,7 +2365,14 @@ def main(argv=None) -> int:
         print(f"This is sample material with your title. Write your own shots in {a.out / 'brief.json'}, then run that file.")
     report = f"publish_report_{a.variant}.json" if a.approve_publish else "draft_report.json" if a.draft else "report.json"
     print(f"{r['status']} in {r['took_s']} s{'' if r['error_code'] == ErrorCode.APPROVAL_STALE else f', see {a.out / report}'}")
-    return 0 if r["status"] in ("PASS", "HOLD") else 2 if r["status"] == "WAITING" else 1
+    ok = r["status"] in ("PASS", "HOLD")
+    if ok or a.auto_clean or os.environ.get("REELFORGE_AUTO_CLEAN"):
+        from reelforge.clean import AutoCleanPolicy, auto_clean_workspace
+        ac_enabled = bool(a.auto_clean or os.environ.get("REELFORGE_AUTO_CLEAN", "").strip().lower() in ("1", "true", "yes", "on"))
+        ac = auto_clean_workspace(a.out, AutoCleanPolicy(enabled=ac_enabled), succeeded=ok)
+        if not ac.get("skipped") and ac.get("moved"):
+            print(f"Auto-clean quarantined {len(ac['moved'])} files -> {ac['run_id']}")
+    return 0 if ok else 2 if r["status"] == "WAITING" else 1
 
 
 if __name__ == "__main__":

@@ -76,6 +76,15 @@ class CancelArgs(Strict):
     job: int = Field(ge=1)
 
 
+class CleanArgs(Strict):
+    project: str | None = None
+    apply: bool = False
+    quarantine: bool = True
+    keep_backups: int = Field(default=1, ge=0, le=20)
+    min_age_minutes: float = Field(default=60.0, ge=0.0)
+    restore_run_id: str | None = None
+
+
 class RerollShotArgs(Strict):
     project: str | None = None
     project_dir: str | None = None
@@ -307,6 +316,21 @@ class Studio:
 
     def cancel(self, a: CancelArgs) -> dict:
         return self.runner.cancel(a.job)
+
+    def clean(self, a: CleanArgs) -> dict:
+        from reelforge.clean import WORKSPACE_PRESET, find, quarantine_items, restore_quarantine
+        target = self.work.path(self.known(a.project)) if a.project else self.work.root
+        if a.restore_run_id:
+            return restore_quarantine(target, a.restore_run_id)
+        items = find(target, WORKSPACE_PRESET, days=0, keep_backups=a.keep_backups, min_age_minutes=a.min_age_minutes)
+        if a.apply and a.quarantine:
+            return quarantine_items(target, items)
+        return {
+            "applied": False,
+            "count": len(items),
+            "bytes": sum(x.size for x in items),
+            "items": [{"category": x.category, "path": x.path.name, "size": x.size, "reason": x.reason} for x in items],
+        }
 
     def reroll_shot(self, a: RerollShotArgs) -> dict:
         """Update and optionally rerun ONLY one target shot inside the sandboxed project, preserving all other shots and HOLD status."""
@@ -553,6 +577,7 @@ STUDIO_ACTIONS: dict[str, tuple[type[Strict], Callable[[Studio, Any], dict]]] = 
     "/api/benchmark": (BenchmarkArgs, Studio.benchmark),
     "/api/autocut": (AutocutArgs, Studio.autocut),
     "/api/create": (CreateArgs, Studio.create),
+    "/api/clean": (CleanArgs, Studio.clean),
 }
 
 
