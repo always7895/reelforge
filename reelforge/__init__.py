@@ -46,17 +46,22 @@ _ALIASES: dict[str, tuple[str, dict[str, str]]] = {'reelforge.analytics.ingest':
   '_color_truth_gate_main'}), 'reelforge.qa.visual_rhythm_gate': ('reelforge.qa.safezone_gate', {'main': '_visual_rhythm_gate_main'}), 'reelforge.memory': ('reelforge.env', {}),
   'reelforge.processes': ('reelforge.env', {}), 'reelforge.net_guard': ('reelforge.env', {}), 'reelforge.cache': ('reelforge.hardware', {}), 'reelforge.vram': (
   'reelforge.hardware', {}), 'reelforge.plugins': ('reelforge.hardware', {}), 'reelforge.cinema': ('reelforge.hardware', {})}
-_OWN = frozenset({'__name__', '__loader__', '__package__', '__spec__', '_host', '_ov'})
+_OWN = frozenset({'__dict__', '__class__', '__name__', '__loader__', '__package__', '__spec__', '__path__', '__file__', '__cached__', '__doc__', '_host', '_ov'})
 class _ModView(types.ModuleType):
     def __init__(self, name: str, host: types.ModuleType, ov: dict[str, str]) -> None:
-        _ = (super().__init__(name), object.__setattr__(self, '_host', host), object.__setattr__(self, '_ov', ov))
-    def __getattr__(self, k: str):
-        return ((host := object.__getattribute__(self, '_host')), (ov := object.__getattribute__(self, '_ov')), [x for x in (*dir(host), *ov) if not x.startswith('_')] if k ==
-          '__all__' else getattr(host, ov.get(k, k)))[-1]
+        _ = (super().__init__(name), object.__setattr__(self, '_host', host), object.__setattr__(self, '_ov', ov), (d := object.__getattribute__(self, '__dict__')),
+          [d.__setitem__(k, v) for k, v in host.__dict__.items() if k not in _OWN and (not k.startswith('__'))],
+          [d.__setitem__(pk, getattr(host, hk)) for pk, hk in ov.items() if hasattr(host, hk)])
+    def __getattribute__(self, k: str):
+        if k in _OWN:
+            return object.__getattribute__(self, k)
+        host, ov = (object.__getattribute__(self, '_host'), object.__getattribute__(self, '_ov'))
+        return [x for x in (*dir(host), *ov) if not x.startswith('_')] if k == '__all__' else getattr(host, ov.get(k, k))
     def __setattr__(self, k: str, v) -> None:
-        _ = object.__setattr__(self, k, v) if k in _OWN else setattr(object.__getattribute__(self, '_host'), object.__getattribute__(self, '_ov').get(k, k), v)
+        _ = object.__setattr__(self, k, v) if k in _OWN else (object.__setattr__(self, k, v),
+          setattr(object.__getattribute__(self, '_host'), object.__getattribute__(self, '_ov').get(k, k), v))
     def __delattr__(self, k: str) -> None:
-        delattr(object.__getattribute__(self, '_host'), object.__getattribute__(self, '_ov').get(k, k))
+        _ = (object.__getattribute__(self, '__dict__').pop(k, None), delattr(object.__getattribute__(self, '_host'), object.__getattribute__(self, '_ov').get(k, k)))
     def __dir__(self) -> list[str]:
         return sorted({*dir(object.__getattribute__(self, '_host')), *object.__getattribute__(self, '_ov')})
 class _AliasLoader(importlib.abc.Loader):
