@@ -2,7 +2,7 @@
 
 ## 繁體中文
 
-**支援版本**：最新的 5.x 版（目前主線發布系列）。
+**支援版本**：最新的 8.x 版（目前主線發布系列）。
 
 **回報漏洞**：請用本庫 Security 分頁的「Report a vulnerability」私下回報，不要開公開 issue。請附版本、重現步驟與影響，不要附真實金鑰。
 
@@ -28,7 +28,7 @@
 - 模型回答視為不可信資料，必須通過格式檢查，且不能推翻規則。
 - `--no-local-gpu`／`REELFORGE_DISABLE_LOCAL_GPU=1` 鎖定所有本機 GPU 後端與本機 loopback GPU 服務，並對宣告 `accelerator: cpu` 之本機端點執行健康檢查防繞過。
 - 所有出站連線皆經 `net_guard` 驗證解析後 IP（防 SSRF、DNS rebinding、雲端 metadata IP 與轉址）。
-- L3 非商業權重（`matanyone`、`mmaudio`、`f5_tts`、`flux_dev`、`omni2sound`、`insightface`、`suno_free`/`udio_free`）預設硬鎖 `commercial_use="forbidden"`；人臉唇形／聲音複製一律強制要求 `consent_recorded=True`。
+- L3 非商業權重（`matanyone`、`matanyone2`、`mmaudio`、`tangoflux`、`f5_tts`、`flux_dev`、`omni2sound`、`insightface`、`suno_free`/`udio_free`）預設硬鎖 `commercial_use="forbidden"`；人臉唇形／聲音複製一律強制要求 `consent_recorded=True`；禁止未驗證 `.ckpt/.pt/.pth` pickle 權重（防範 `CVE-2025-32434`）。
 
 **你要負責的部分**：插件（entry points）與別人給的 ComfyUI 工作流會以你的權限執行，只用可信來源。ComfyUI 自訂節點、GLB、Blender 檔與模型權重可能含有惡意內容，只用可信來源。不要把 ComfyUI 或本機 LLM 伺服器直接暴露到公開網路。
 
@@ -36,7 +36,7 @@
 
 ## English
 
-**Supported version**: the latest 5.x release series.
+**Supported version**: the latest 8.x release series.
 
 **Reporting**: use "Report a vulnerability" in the Security tab of this repository. Do not open a public issue. Include the version, steps to reproduce and the impact. Never include a real key.
 
@@ -62,7 +62,7 @@
 - Model answers are untrusted data. They must pass a format check and cannot overrule a rule.
 - `--no-local-gpu` / `REELFORGE_DISABLE_LOCAL_GPU=1` locks out all local GPU backends and local loopback GPU workers, verifying CPU-only health responses against hidden GPU/VRAM tokens.
 - All outbound HTTP/HTTPS calls route through `net_guard` (DNS resolution + IP validation before dialing, blocking RFC1918/link-local/CGNAT/metadata IPs and redirects).
-- L3 non-commercial weights (`matanyone`, `mmaudio`, `f5_tts`, `flux_dev`, `omni2sound`, `insightface`, `suno_free`/`udio_free`) are hard-locked `commercial_use="forbidden"`; lip-sync and voice cloning always require explicit `consent_recorded=True`.
+- L3 non-commercial weights (`matanyone`, `matanyone2`, `mmaudio`, `tangoflux`, `f5_tts`, `flux_dev`, `omni2sound`, `insightface`, `suno_free`/`udio_free`) are hard-locked `commercial_use="forbidden"`; lip-sync and voice cloning always require explicit `consent_recorded=True`; unverified `.ckpt/.pt/.pth` pickle weights are blocked (`CVE-2025-32434`).
 
 **Your part**: plugins (entry points) and ComfyUI workflows from others run with your rights, so use sources you trust. ComfyUI custom nodes, GLB files, Blender files and model weights can be malicious, so use sources you trust. Do not expose ComfyUI or a local LLM server to the public internet.
 

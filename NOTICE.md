@@ -73,7 +73,7 @@ Where the models and data come from. "Licence file" is the text that was read at
 |---|---|---|---|
 | BreezyVoice | MediaTek Research | Apache-2.0 | Licence file of `mtkresearch/BreezyVoice` |
 | BreezyVoice as ONNX, voices `female_zh` and `male_zh` | Converted by `gnehs` (`gnehs/BreezyVoice-ONNX`), changed and quantized. The voices were made with Qwen3-TTS voice design and are no recordings, says the model card | Apache-2.0 | Card only for the conversion; the licence files of BreezyVoice and Qwen3-TTS, which it comes from, were checked |
-| Qwen3-TTS | Alibaba Cloud. Made the two voices; not used by ReelForge | Apache-2.0 | Licence file of `QwenLM/Qwen3-TTS` |
+| Qwen3-TTS | Alibaba Cloud (`QwenLM/Qwen3-TTS`). Optional L1 `qwen3_tts` adapter (clone mode requires `consent_recorded=True`) | Apache-2.0 | Licence file of `QwenLM/Qwen3-TTS` |
 | `reelforge/audio/breezy_runner.py` | Follows the example in `gnehs/BreezyVoice-ONNX`, rewritten for numpy | Apache-2.0 for the example | Card only |
 | Whisper small | OpenAI, converted to CTranslate2 by SYSTRAN (`Systran/faster-whisper-small`) | MIT | Licence file of `openai/whisper`; conversion: card only |
 | Breeze-ASR-25 | MediaTek Research, converted to CTranslate2 int8 by a third party (`phate334/Breeze-ASR-25-int8-CT2`) | Apache-2.0 | Licence files of both |

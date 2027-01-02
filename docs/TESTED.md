@@ -119,6 +119,8 @@ Skipped on Windows and macOS: comparisons with scikit-image and pages in Chromiu
 | FFmpeg 卡住時連同子行程結束 | Ubuntu、Windows；v1.6.0 新增，見[執行紀錄](#執行紀錄) | 無紀錄：沒有遇過 FFmpeg 自己卡住的情況 | 會卡住的替身 |
 | `reelforge vqa --ref`：畫面、亮度、閃爍與聲音 | Ubuntu、Windows；v1.6.0 新增，見[執行紀錄](#執行紀錄) | 無紀錄 | 測試自行產生的影片；門檻未校準 |
 | `tools/render_regression.py` | 工具本身：Ubuntu、Windows；示範片與 PR 基準比對：Ubuntu；v1.6.0 新增，見[執行紀錄](#執行紀錄) | 無紀錄 | |
+| `viral-plan`、`sfx`、`safezone`、`audit-production`、`audio-realism`、`rhythm`、`lint-rules`、`schema`、`sota-gate`、`sota-stack`、Hypothesis 與 Z3 測試 | Ubuntu、Windows | Windows 11，合成音軌／企劃／影片 | |
+| `opencut` 與 `remotion` 匯出、TTS/V2A 轉接器、ComfyUI/LightX2V/DiffSynth 路由與配方 | Ubuntu、Windows | 無紀錄：未連真實外部伺服器 | 本機假 HTTP 伺服器與 schema 驗證 |
 
 ### 已測硬體清單
 

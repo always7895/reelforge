@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reelforge"
-version = "7.1.0"
+version = "8.0.0"
 description = "Cross-hardware AI video engine and auto-editor: ComfyUI, local LLMs, Blender, Three.js, Manim, dynamic VRAM handoff, YuNet active-speaker reframe, QA gates, and approval-gated publishing"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -25,7 +25,7 @@ render = ["playwright>=1.48"]
 manim = ["manim>=0.19"]
 ffmpeg = ["imageio-ffmpeg>=0.6"]
 diffusers = ["torch>=2.6", "diffusers>=0.35", "transformers>=4.51", "accelerate>=1.0", "ftfy", "sentencepiece"]
-dev = ["build>=1.2", "imageio-ffmpeg>=0.6", "pytest>=8", "ruff>=0.8", "scikit-image>=0.24"]
+dev = ["build>=1.2", "hypothesis>=6.100", "imageio-ffmpeg>=0.6", "pytest>=8", "ruff>=0.8", "scikit-image>=0.24", "z3-solver>=4.13"]
 
 [project.scripts]
 reelforge = "reelforge.cli:main"

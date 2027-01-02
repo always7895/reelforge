@@ -1,1 +1,0 @@
-{"id": "waves-01", "project": "demo", "kind": "video", "prompt": "Waves break on black rocks, spray lifts in the wind, locked camera, overcast light", "width": 480, "height": 832, "fps": 16, "num_frames": 81, "params": {"engine": "wan", "offload": "model"}}
