@@ -111,7 +111,9 @@ TOOLS = {"fx": "backends.threejs_fx", "manim": "backends.manim_fx", "diffusers":
          "color-truth": "qa.color_truth_gate",
          "motion-bridge": "post.motion_bridge",
          "director": "director.studio",
-         "comfy-stack": "backends.comfy_stack"}
+         "comfy-stack": "backends.comfy_stack",
+         "sota-gate": "qa.v8_sota_gates",
+         "sota-stack": "backends.sota_2027_router"}
 
 
 def main(argv=None) -> int:
@@ -123,11 +125,14 @@ def main(argv=None) -> int:
         print(__version__)
         return 0
     prev_gpu_env = None
+    prev_cuda_env = None
     prev_gpu_flag = None
     no_gpu_flag = "--no-local-gpu" in argv and (not argv or argv[0] != "route")
     if no_gpu_flag:
         prev_gpu_env = os.environ.get("REELFORGE_DISABLE_LOCAL_GPU")
+        prev_cuda_env = os.environ.get("CUDA_VISIBLE_DEVICES")
         os.environ["REELFORGE_DISABLE_LOCAL_GPU"] = "1"
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
         try:
             from reelforge.backends.registry import local_gpu_disabled as _lgd
             from reelforge.backends.registry import set_disable_local_gpu as _set_lgd
@@ -144,6 +149,10 @@ def main(argv=None) -> int:
                 os.environ.pop("REELFORGE_DISABLE_LOCAL_GPU", None)
             else:
                 os.environ["REELFORGE_DISABLE_LOCAL_GPU"] = prev_gpu_env
+            if prev_cuda_env is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = prev_cuda_env
             if prev_gpu_flag is not None:
                 try:
                     from reelforge.backends.registry import set_disable_local_gpu as _set_lgd

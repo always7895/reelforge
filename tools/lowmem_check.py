@@ -50,9 +50,9 @@ def verify_longform_streaming() -> dict:
     import tracemalloc
 
     import numpy as np
+    from reelforge.post.grade import Look
 
     from reelforge.post import grade
-    from reelforge.post.grade import Look
     from reelforge.post.master_assembler import CardLayer
     from reelforge.qa.stream_bus import DuplicateTracker, FrozenBgTracker, StaticRunTracker
 

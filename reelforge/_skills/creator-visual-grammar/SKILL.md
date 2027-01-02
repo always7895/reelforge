@@ -1,13 +1,9 @@
 ---
 name: creator-visual-grammar
-description: Visual restraint, Shotcraft continuous camera, anti-slop, and WCAG rules.
+description: Visual restraint, Shotcraft camera, safe-zone chyron, anti-slop, and WCAG rules.
 ---
 
-# Visual grammar
-
 ```bash
-reelforge shotcraft --list-recipes --json && reelforge anti-slop --video film.mp4 --json
+reelforge sota-gate --chyron-preview && reelforge anti-slop --video film.mp4 --json
 ```
-
-- Fix WCAG contrast via color/backing, never weaken gates; prefer `shotcraft` One-Take cameras.
-- Pass `anti-slop` (zero neon slop, cliches, or badge clutter); verify custom LUT rights.
+- Keep WCAG contrast via color/backing (never weaken gates), clamp chyrons inside 5-platform safe zones, verify LUT rights.
